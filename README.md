@@ -63,9 +63,15 @@ The graph provides two complementary reading modes:
 
 In short: **Animate shows how a project grows**, while **Final shows the full historical geometry at once**.
 
+### Keyboard controls
+
+- With focus on the page, press **Space** to play or pause and **← / →** to step by day.
+- Use **Tab** to reach the mode selector, playback toolbar, timeline and speed slider. Arrow keys operate the focused control.
+- Pause playback to filter the graph. In either legend column, use **↑ / ↓** to move and **Space** or **Enter** to select multiple entries.
+
 ## Getting Started
 
-**Requirements:** [Rust](https://rustup.rs/), [Node.js](https://nodejs.org/) with [pnpm](https://pnpm.io/)
+**Requirements** — [Rust](https://rustup.rs/) 1.95 or newer and [Node.js](https://nodejs.org/) with [pnpm](https://pnpm.io/). CI uses Node.js 24 and pnpm 10. The exact pnpm version is pinned in `frontend/package.json`.
 
 ```bash
 git clone https://github.com/nshcr/git-commits-threadline.git
@@ -81,6 +87,14 @@ For GitHub Pages subpath deployments, set `BASE_PATH` before running export:
 ```bash
 BASE_PATH=/git-commits-threadline/ ./scripts/export.sh
 ```
+
+### Large repositories
+
+The exporter uses up to four workers to write chunks. When Git's commit-graph index is available, it also decodes commits in parallel and merges the batches in traversal order. Repositories without an index use a shared object cache during traversal.
+
+Once the graph contains more than 10,000 commits, both playback modes move the force simulation to a Web Worker. The page keeps drawing and handling input while the worker computes the next set of positions. Deploy the entire `assets/` directory, including the hashed worker script. If the browser cannot start the worker, the same layout runs on the main thread.
+
+For graphs above that threshold, zooming out to 30% or less enables a WebGL 2 overview on supported hardware. Zooming in brings back the detailed Canvas view with directional arrows. The page also uses Canvas if WebGL is unavailable, a known software renderer is detected, or the graphics context is lost.
 
 ## Local Development — Adding Repositories
 
@@ -117,14 +131,13 @@ Contributions are welcome: repository additions, visualization improvements, bug
 **Other contributions:** open an issue or PR. The architecture is straightforward:
 
 - Rust backend exports commit graph data
-- Vite/TypeScript frontend renders and animates the graph
+- Vite and TypeScript bundle the two static pages. [UI SDK Web Components](https://ui-sdk.dev/docs/web-components/installation) handle the interface, while D3 handles the layout and Canvas and WebGL render the graph.
 
 ## Acknowledgements
 
-Built on the shoulders of two excellent libraries:
-
 - **[Gitoxide](https://github.com/GitoxideLabs/gitoxide)** — a pure-Rust Git implementation that makes traversing commit graphs both fast and a pleasure to work with
 - **[D3.js](https://github.com/d3/d3)** — the force simulation and rendering backbone of every graph on this site
+- **[UI SDK](https://ui-sdk.dev/)** — controls for repository search and sorting, playback, and the graph legend
 
 ## A Note on Authorship
 
