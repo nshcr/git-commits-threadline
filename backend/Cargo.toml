@@ -13,3 +13,6 @@ gix = { version = "0.91", default-features = false, features = [
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 anyhow = "1"
+
+[dev-dependencies]
+tempfile = "3"

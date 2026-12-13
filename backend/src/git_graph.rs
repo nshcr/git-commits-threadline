@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use gix::objs::commit::ref_iter::Token;
@@ -102,6 +102,7 @@ pub fn build_graph(repo_path: &Path) -> Result<GraphData> {
     // Walk all commits from all branch tips
     let tip_ids = branches_raw.iter().map(|(_, id)| *id);
 
+    let indexed = commit_graph.is_some();
     let walk = repo
         .rev_walk(tip_ids)
         .with_commit_graph(commit_graph)
@@ -109,108 +110,8 @@ pub fn build_graph(repo_path: &Path) -> Result<GraphData> {
         .all()
         .context("Failed to start revision walk")?;
 
-    // Collect all commits
-    let mut commits = Vec::new();
     let mut indices = HashMap::new();
-    // Author, committer and branch strings repeat throughout long histories.
-    let mut strings = HashSet::new();
-    let default_branch: Rc<str> = Rc::from(main_branch_name.as_str());
-
-    for info in walk {
-        let info = info.context("Failed to read commit during walk")?;
-        let std::collections::hash_map::Entry::Vacant(entry) = indices.entry(info.id) else {
-            continue;
-        };
-        entry.insert(commits.len());
-        let hash = info.id;
-        let short_hash = hash.to_hex_with_len(7).to_string();
-        let parent_hashes = info.parent_ids;
-        let timestamp = info.commit_time.unwrap_or(0);
-
-        let commit = repo
-            .find_commit(info.id)
-            .context("Failed to find commit object")?;
-        // Continue through the headers once, including on signed commits.
-        let mut tokens = commit.iter();
-        let author = loop {
-            if let Token::Author { signature } = tokens
-                .next()
-                .context("Missing author")?
-                .context("Failed to read author")?
-            {
-                break signature.trim();
-            }
-        };
-        let author_name = intern(&mut strings, &String::from_utf8_lossy(author.name));
-        let author_email = String::from_utf8_lossy(author.email);
-        let author_date = format_timestamp(author.seconds());
-
-        let Token::Committer { signature } = tokens
-            .next()
-            .context("Missing committer")?
-            .context("Failed to read committer")?
-        else {
-            anyhow::bail!("Missing committer");
-        };
-        let committer = signature.trim();
-        let committer_name = intern(&mut strings, &String::from_utf8_lossy(committer.name));
-        let committer_email = intern(&mut strings, &String::from_utf8_lossy(committer.email));
-        let committer_date = if committer.seconds() == author.seconds() {
-            author_date.clone()
-        } else {
-            format_timestamp(committer.seconds())
-        };
-
-        let (message, trailer_co_authors) = tokens
-            .message()
-            .map(|raw| parse_commit_message(raw))
-            .unwrap_or_default();
-
-        let mut authors = Vec::with_capacity(1 + trailer_co_authors.len());
-        let primary_email = intern(&mut strings, &normalize_email(&author_email));
-        if !primary_email.is_empty() {
-            authors.push(CommitAuthor {
-                name: display_name(&mut strings, &author_name, &primary_email),
-                email: primary_email.clone(),
-                role: AuthorRole::Author,
-            });
-        }
-        if !trailer_co_authors.is_empty() {
-            let mut seen_emails = HashSet::new();
-            seen_emails.insert(primary_email.clone());
-            for mut co in trailer_co_authors {
-                co.email = intern(&mut strings, &normalize_email(&co.email));
-                if !co.email.is_empty() && seen_emails.insert(co.email.clone()) {
-                    co.name = display_name(&mut strings, &co.name, &co.email);
-                    authors.push(co);
-                }
-            }
-        }
-
-        commits.push(CommitNode {
-            is_merge: parent_hashes.len() > 1,
-            is_root: parent_hashes.is_empty(),
-            child_count: 0,
-            is_main_tip: false,
-            branches: Vec::new(),
-            original_branch: default_branch.clone(),
-            hash,
-            short_hash,
-            parent_hashes,
-            authors,
-            author_name,
-            author_email: primary_email,
-            timestamp,
-            author_date,
-            committer_name,
-            committer_email,
-            committer_date,
-            message,
-        });
-    }
-
-    drop(strings);
-
+    let mut commits = read_commits(walk, &mut indices, &main_branch_name, indexed)?;
     let total_commits = commits.len();
 
     // Build BranchInfo list
@@ -257,7 +158,7 @@ pub fn build_graph(repo_path: &Path) -> Result<GraphData> {
             }
         })
         .collect();
-    authors.sort_by(|a, b| b.commit_count.cmp(&a.commit_count));
+    authors.sort_by_key(|author| std::cmp::Reverse(author.commit_count));
 
     // Derive repo name
     let repo_name = repo_path
@@ -276,6 +177,154 @@ pub fn build_graph(repo_path: &Path) -> Result<GraphData> {
         authors,
         mailmap,
         github_url,
+    })
+}
+
+fn read_commits(
+    walk: gix::revision::Walk<'_>,
+    indices: &mut HashMap<gix::ObjectId, usize>,
+    main: &str,
+    indexed: bool,
+) -> Result<Vec<CommitNode>> {
+    let main: Arc<str> = Arc::from(main);
+    let repo = walk.repo();
+    let mut entries = walk.fuse().filter_map(|result| {
+        let info = match result.context("Failed to read commit during walk") {
+            Ok(info) => info,
+            Err(err) => return Some(Err(err)),
+        };
+        let index = indices.len();
+        let std::collections::hash_map::Entry::Vacant(entry) = indices.entry(info.id) else {
+            return None;
+        };
+        entry.insert(index);
+        Some(Ok(info.detach()))
+    });
+    let workers = crate::worker_limit();
+    if !indexed || workers == 1 {
+        // Without a commit-graph, reuse the walk's cached object before it is evicted.
+        let mut strings = HashSet::new();
+        return entries
+            .map(|info| read_commit(repo, info?, &main, &mut strings))
+            .collect();
+    }
+
+    // The commit-graph provides topology without inflating full objects. Decode
+    // bounded batches concurrently, joining in walk order to preserve time ties.
+    std::thread::scope(|scope| {
+        let mut jobs = VecDeque::new();
+        let mut commits = Vec::new();
+        loop {
+            while jobs.len() < workers {
+                let batch = entries.by_ref().take(2048).collect::<Result<Vec<_>>>()?;
+                if batch.is_empty() {
+                    break;
+                }
+                let repo = repo.clone();
+                let main = &main;
+                jobs.push_back(std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let mut strings = HashSet::new();
+                    batch
+                        .into_iter()
+                        .map(|info| read_commit(&repo, info, main, &mut strings))
+                        .collect::<Result<Vec<_>>>()
+                })?);
+            }
+            let Some(job) = jobs.pop_front() else {
+                return Ok(commits);
+            };
+            let mut batch = job
+                .join()
+                .map_err(|_| anyhow::anyhow!("Commit reader panicked"))??;
+            commits.append(&mut batch);
+        }
+    })
+}
+
+fn read_commit(
+    repo: &gix::Repository,
+    info: gix::traverse::commit::Info,
+    default_branch: &Arc<str>,
+    strings: &mut HashSet<Arc<str>>,
+) -> Result<CommitNode> {
+    let hash = info.id;
+    let parent_hashes = info.parent_ids;
+    let timestamp = info.commit_time.unwrap_or(0);
+
+    let commit = repo
+        .find_commit(info.id)
+        .context("Failed to find commit object")?;
+    // Continue through the headers once, including on signed commits.
+    let mut tokens = commit.iter();
+    let author = loop {
+        if let Token::Author { signature } = tokens
+            .next()
+            .context("Missing author")?
+            .context("Failed to read author")?
+        {
+            break signature.trim();
+        }
+    };
+    let author_name = intern(strings, &String::from_utf8_lossy(author.name));
+    let author_email = String::from_utf8_lossy(author.email);
+    let author_date = author.seconds();
+
+    let Token::Committer { signature } = tokens
+        .next()
+        .context("Missing committer")?
+        .context("Failed to read committer")?
+    else {
+        anyhow::bail!("Missing committer");
+    };
+    let committer = signature.trim();
+    let committer_name = intern(strings, &String::from_utf8_lossy(committer.name));
+    let committer_email = intern(strings, &String::from_utf8_lossy(committer.email));
+    let committer_date = committer.seconds();
+
+    let (message, trailer_co_authors) = tokens
+        .message()
+        .map(|raw| parse_commit_message(raw))
+        .unwrap_or_default();
+
+    let mut authors = Vec::with_capacity(1 + trailer_co_authors.len());
+    let primary_email = intern(strings, &normalize_email(&author_email));
+    if !primary_email.is_empty() {
+        authors.push(CommitAuthor {
+            name: display_name(strings, &author_name, &primary_email),
+            email: primary_email.clone(),
+            role: AuthorRole::Author,
+        });
+    }
+    if !trailer_co_authors.is_empty() {
+        let mut seen_emails = HashSet::new();
+        seen_emails.insert(primary_email.clone());
+        for mut co in trailer_co_authors {
+            co.email = intern(strings, &normalize_email(&co.email));
+            if !co.email.is_empty() && seen_emails.insert(co.email.clone()) {
+                co.name = display_name(strings, &co.name, &co.email);
+                authors.push(co);
+            }
+        }
+    }
+
+    Ok(CommitNode {
+        is_merge: parent_hashes.len() > 1,
+        is_root: parent_hashes.is_empty(),
+        child_count: 0,
+        is_main_tip: false,
+        branches: Vec::new(),
+        original_branch: default_branch.clone(),
+        hash,
+        parent_hashes,
+        authors,
+        author_name,
+        author_email: primary_email,
+        timestamp,
+        author_date,
+        committer_name,
+        committer_email,
+        committer_date,
+        message,
     })
 }
 
@@ -401,45 +450,10 @@ fn detect_main_branch(
             return Ok(preferred.to_string());
         }
     }
-    if let Ok(head) = repo.head_ref() {
-        if let Some(head_ref) = head {
-            let name = head_ref.name().shorten().to_string();
-            return Ok(name);
-        }
+    if let Ok(Some(head_ref)) = repo.head_ref() {
+        return Ok(head_ref.name().shorten().to_string());
     }
     Ok(branches[0].0.clone())
-}
-
-fn format_timestamp(seconds: gix::date::SecondsSinceUnixEpoch) -> String {
-    let secs = seconds as i64;
-    chrono_from_epoch(secs)
-}
-
-fn chrono_from_epoch(secs: i64) -> String {
-    let days = secs / 86400;
-    let time_of_day = secs % 86400;
-    let hours = time_of_day / 3600;
-    let minutes = (time_of_day % 3600) / 60;
-    let seconds = time_of_day % 60;
-    let (year, month, day) = days_to_ymd(days);
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        year, month, day, hours, minutes, seconds
-    )
-}
-
-fn days_to_ymd(days: i64) -> (i64, u32, u32) {
-    let z = days + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u32;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
 }
 
 fn parse_commit_message(raw: &[u8]) -> (String, Vec<CommitAuthor>) {
@@ -480,7 +494,7 @@ fn normalize_email(email: &str) -> String {
     email.trim().to_lowercase()
 }
 
-fn display_name(strings: &mut HashSet<Rc<str>>, name: &str, email: &Rc<str>) -> Rc<str> {
+fn display_name(strings: &mut HashSet<Arc<str>>, name: &str, email: &Arc<str>) -> Arc<str> {
     let name = name.trim();
     if name.is_empty() {
         email.clone()
@@ -489,11 +503,11 @@ fn display_name(strings: &mut HashSet<Rc<str>>, name: &str, email: &Rc<str>) -> 
     }
 }
 
-fn intern(strings: &mut HashSet<Rc<str>>, value: &str) -> Rc<str> {
+fn intern(strings: &mut HashSet<Arc<str>>, value: &str) -> Arc<str> {
     if let Some(existing) = strings.get(value) {
         return existing.clone();
     }
-    let value: Rc<str> = Rc::from(value);
+    let value: Arc<str> = Arc::from(value);
     strings.insert(value.clone());
     value
 }

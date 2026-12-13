@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GraphData {
@@ -63,8 +63,8 @@ pub struct Mailmap {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitAuthor {
-    pub name: Rc<str>,
-    pub email: Rc<str>,
+    pub name: Arc<str>,
+    pub email: Arc<str>,
     pub role: AuthorRole,
 }
 
@@ -78,22 +78,23 @@ pub enum AuthorRole {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CommitNode {
-    #[serde(serialize_with = "serialize_hash")]
+    #[serde(flatten, serialize_with = "serialize_hashes")]
     pub hash: gix::ObjectId,
-    pub short_hash: String,
     #[serde(serialize_with = "serialize_parents")]
     pub parent_hashes: gix::traverse::commit::ParentIds,
     pub authors: Vec<CommitAuthor>,
-    pub author_name: Rc<str>,
-    pub author_email: Rc<str>,
+    pub author_name: Arc<str>,
+    pub author_email: Arc<str>,
     pub timestamp: i64,
-    pub author_date: String,
-    pub committer_name: Rc<str>,
-    pub committer_email: Rc<str>,
-    pub committer_date: String,
+    #[serde(serialize_with = "serialize_date")]
+    pub author_date: i64,
+    pub committer_name: Arc<str>,
+    pub committer_email: Arc<str>,
+    #[serde(serialize_with = "serialize_date")]
+    pub committer_date: i64,
     pub message: String,
     pub branches: Vec<String>,
-    pub original_branch: Rc<str>,
+    pub original_branch: Arc<str>,
     pub is_merge: bool,
     pub child_count: usize,
     pub is_main_tip: bool,
@@ -102,11 +103,17 @@ pub struct CommitNode {
 
 // Keep IDs in the walk's compact form until writing the chunk. Git's
 // one-parent case fits inline, and the JSON still contains hexadecimal IDs.
-fn serialize_hash<S: serde::Serializer>(
+fn serialize_hashes<S: serde::Serializer>(
     hash: &gix::ObjectId,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(hash.hex_to_buf(&mut gix::hash::Kind::hex_buf()))
+    use serde::ser::SerializeStruct;
+    let mut buf = gix::hash::Kind::hex_buf();
+    let hex = hash.hex_to_buf(&mut buf);
+    let mut fields = serializer.serialize_struct("Hashes", 2)?;
+    fields.serialize_field("hash", hex)?;
+    fields.serialize_field("short_hash", &hex[..7])?;
+    fields.end()
 }
 
 fn serialize_parents<S: serde::Serializer>(
@@ -120,4 +127,31 @@ fn serialize_parents<S: serde::Serializer>(
         seq.serialize_element(id.hex_to_buf(&mut buf))?;
     }
     seq.end()
+}
+
+fn serialize_date<S: serde::Serializer>(&secs: &i64, serializer: S) -> Result<S::Ok, S::Error> {
+    let days = secs / 86400;
+    let time_of_day = secs % 86400;
+    let hours = time_of_day / 3600;
+    let minutes = (time_of_day % 3600) / 60;
+    let seconds = time_of_day % 60;
+    let (year, month, day) = days_to_ymd(days);
+    serializer.collect_str(&format_args!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        year, month, day, hours, minutes, seconds
+    ))
+}
+
+fn days_to_ymd(days: i64) -> (i64, u32, u32) {
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d)
 }

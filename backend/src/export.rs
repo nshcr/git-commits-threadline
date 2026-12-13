@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::git_graph::build_graph;
-use crate::models::{ChunkData, ChunkInfo, GraphMeta};
+use crate::models::{ChunkData, ChunkInfo, CommitNode, GraphMeta};
 
 const CHUNK_SIZE: usize = 2500;
 
@@ -61,37 +61,18 @@ pub fn export_all() -> Result<()> {
                 fs::create_dir_all(&data_dir)
                     .with_context(|| format!("Failed to create {}", data_dir.display()))?;
 
-                // Split commits into content-hashed chunks
-                let mut chunk_infos: Vec<ChunkInfo> = Vec::new();
-                let mut chunk_json = Vec::new();
-                for (chunk_idx, chunk_commits) in graph.commits.chunks(CHUNK_SIZE).enumerate() {
-                    let chunk_data = ChunkData {
-                        index: chunk_idx,
-                        commits: chunk_commits,
-                    };
-                    chunk_json.clear();
-                    serde_json::to_writer(&mut chunk_json, &chunk_data)
-                        .context("Failed to serialize chunk")?;
-                    let hash = content_hash(&chunk_json);
-                    let filename = format!("chunk-{}.json", hash);
-                    fs::write(data_dir.join(&filename), &chunk_json)
-                        .with_context(|| format!("Failed to write {}", filename))?;
-                    chunk_infos.push(ChunkInfo {
-                        index: chunk_idx,
-                        file: filename,
-                        commit_count: chunk_commits.len(),
-                    });
-                }
+                let chunk_infos = write_chunks(&data_dir, &graph.commits)?;
+                drop(graph.commits);
 
                 // Write meta.json (everything except commits + chunk manifest)
                 let meta = GraphMeta {
-                    repo_name: graph.repo_name.clone(),
+                    repo_name: graph.repo_name,
                     total_commits: graph.total_commits,
-                    branches: graph.branches.clone(),
-                    main_branch: graph.main_branch.clone(),
-                    authors: graph.authors.clone(),
-                    mailmap: graph.mailmap.clone(),
-                    github_url: graph.github_url.clone(),
+                    branches: graph.branches,
+                    main_branch: graph.main_branch,
+                    authors: graph.authors,
+                    mailmap: graph.mailmap,
+                    github_url: graph.github_url,
                     chunks: chunk_infos,
                 };
                 let meta_json = serde_json::to_string(&meta).context("Failed to serialize meta")?;
@@ -129,25 +110,25 @@ pub fn export_all() -> Result<()> {
 
                 println!(
                     "  -> {} commits, {} branches, {} authors",
-                    graph.total_commits,
-                    graph.branches.len(),
-                    graph.authors.len()
+                    meta.total_commits,
+                    meta.branches.len(),
+                    meta.authors.len()
                 );
 
-                let display_name = graph
+                let display_name = meta
                     .github_url
                     .as_deref()
                     .and_then(|u| u.strip_prefix("https://github.com/"))
                     .map(|s| s.to_string())
-                    .unwrap_or_else(|| graph.repo_name.clone());
+                    .unwrap_or_else(|| meta.repo_name.clone());
 
                 repos.push(RepoInfo {
                     display_name,
                     dir_name: repo_name,
-                    total_commits: graph.total_commits,
-                    branch_count: graph.branches.len(),
-                    author_count: graph.authors.len(),
-                    github_url: graph.github_url.clone(),
+                    total_commits: meta.total_commits,
+                    branch_count: meta.branches.len(),
+                    author_count: meta.authors.len(),
+                    github_url: meta.github_url,
                 });
             }
             Err(e) => {
@@ -232,4 +213,42 @@ fn content_hash(data: &[u8]) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     data.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
+}
+
+// Keep the manifest in chronological order even when chunks finish out of order.
+// Bound parallelism because each worker retains its own JSON buffer.
+fn write_chunks(data_dir: &Path, commits: &[CommitNode]) -> Result<Vec<ChunkInfo>> {
+    let mut manifest: Vec<_> = commits
+        .chunks(CHUNK_SIZE)
+        .enumerate()
+        .map(|(index, chunk)| ChunkInfo {
+            index,
+            file: String::new(),
+            commit_count: chunk.len(),
+        })
+        .collect();
+    let workers = crate::worker_limit().min(manifest.len());
+    gix::parallel::in_parallel_if(
+        || workers > 1,
+        manifest.iter_mut().zip(commits.chunks(CHUNK_SIZE)),
+        Some(workers),
+        // A typical commit occupies 600–700 bytes. Grow normally for larger messages.
+        |_| Vec::with_capacity(CHUNK_SIZE.min(commits.len()) * 768),
+        |(info, commits), json| -> Result<()> {
+            json.clear();
+            serde_json::to_writer(
+                &mut *json,
+                &ChunkData {
+                    index: info.index,
+                    commits,
+                },
+            )
+            .context("Failed to serialize chunk")?;
+            info.file = format!("chunk-{}.json", content_hash(json));
+            fs::write(data_dir.join(&info.file), json)
+                .with_context(|| format!("Failed to write {}", info.file))
+        },
+        gix::parallel::IdentityWithResult::default(),
+    )?;
+    Ok(manifest)
 }
