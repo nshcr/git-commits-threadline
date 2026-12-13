@@ -83,10 +83,11 @@ export class ForceGraph {
     return node;
   }
 
-  flush(): void {
-    if (!this.dirty) return;
+  flush(): boolean {
+    if (!this.dirty) return false;
     this.dirty = false;
     this.layout.flush();
+    return true;
   }
 
   resize(width: number, height: number): void {

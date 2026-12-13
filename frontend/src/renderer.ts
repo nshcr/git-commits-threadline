@@ -1,4 +1,5 @@
 import * as d3 from 'd3';
+import { createOverview } from './overview.ts';
 import type { SimLink, SimNode } from './types';
 
 export interface HighlightFilter {
@@ -13,7 +14,18 @@ export class GraphRenderer {
   zoomBehavior: d3.ZoomBehavior<HTMLCanvasElement, unknown>;
   nodes: SimNode[] = [];
   links: SimLink[] = [];
-  highlightFilter: HighlightFilter | null = null;
+  private filter: HighlightFilter | null = null;
+  private overview?: ReturnType<typeof createOverview>;
+  private requestRender: () => void;
+
+  get highlightFilter() { return this.filter; }
+
+  set highlightFilter(value: HighlightFilter | null) {
+    this.filter = value;
+    // Legend rebuilds also arrive here when mailmap changes with no filters.
+    this.overview?.invalidateStyle();
+  }
+
   /** The node the cursor is currently hovering over (null = none). Set by the caller. */
   hoveredNode: SimNode | null = null;
   private canvas: HTMLCanvasElement;
@@ -22,7 +34,8 @@ export class GraphRenderer {
   private quadtree: d3.Quadtree<SimNode> | null = null;
   private moving = false;
 
-  constructor(canvas: HTMLCanvasElement) {
+  constructor(canvas: HTMLCanvasElement, requestRender: () => void) {
+    this.requestRender = requestRender;
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d')!;
 
@@ -34,9 +47,36 @@ export class GraphRenderer {
       });
   }
 
-  invalidateQuadtree(moving = false): void {
+  positionsChanged(moving = false): void {
+    this.overview?.invalidatePositions();
     this.quadtree = null;
     this.moving = moving;
+  }
+
+  private disableOverview() {
+    this.overview?.layer.remove();
+    this.overview = null;
+  }
+
+  private drawOverview(hasFilter: boolean, drawArrows: boolean): SimNode[] | null {
+    if (this.nodes.length <= 10000 || drawArrows) {
+      if (this.overview) this.overview.layer.hidden = true;
+      return null;
+    }
+    try {
+      if (this.overview === undefined) {
+        this.overview = createOverview(this.canvas, () => {
+          this.disableOverview();
+          this.requestRender();
+        });
+      }
+      return this.overview?.render(this.nodes, this.links,
+        hasFilter ? node => this.isNodeHighlighted(node) : null, this.transform, this.dpr) ?? null;
+    } catch (error) {
+      console.warn('Falling back to Canvas for the graph overview', error);
+      this.disableOverview();
+      return null;
+    }
   }
 
   render(): void {
@@ -67,6 +107,85 @@ export class GraphRenderer {
     const drawArrows = transform.k > 0.3;
     const hasFilter = this.highlightFilter !== null &&
       (this.highlightFilter.branches.size > 0 || this.highlightFilter.authors.size > 0);
+    const specialNodes = this.drawOverview(hasFilter, drawArrows)
+      ?? this.drawCanvasGraph(minX, minY, maxX, maxY, hasFilter, drawBorders, drawArrows);
+
+    // === Hover highlight ring ===
+    // Drawn before special markers so special-node rings paint on top.
+    const hov = this.hoveredNode;
+    if (hov && hov.x !== undefined && hov.y !== undefined) {
+      const nx = hov.x!;
+      const ny = hov.y!;
+      if (nx >= minX && nx <= maxX && ny >= minY && ny <= maxY) {
+        const ringW = Math.max(0.6, 1.5 / transform.k);
+        // Inner bright ring
+        ctx.globalAlpha = 0.9;
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = ringW;
+        ctx.beginPath();
+        ctx.arc(nx, ny, hov.radius + ringW * 1.8, 0, 2 * Math.PI);
+        ctx.stroke();
+        // Outer soft halo
+        ctx.globalAlpha = 0.25;
+        ctx.lineWidth = ringW * 2.5;
+        ctx.beginPath();
+        ctx.arc(nx, ny, hov.radius + ringW * 4.5, 0, 2 * Math.PI);
+        ctx.stroke();
+      }
+    }
+
+    // === Draw special markers for root and tip nodes ===
+    if (drawBorders && specialNodes.length > 0) {
+      ctx.globalAlpha = 1.0;
+      const ringWidth = Math.max(0.8, 1.5 / transform.k);
+      ctx.lineWidth = ringWidth;
+
+      for (const node of specialNodes) {
+        const hi = hasFilter ? this.isNodeHighlighted(node) : true;
+        if (!hi) continue;
+
+        if (node.is_root) {
+          // Double ring in green
+          ctx.strokeStyle = '#3fb950';
+          ctx.beginPath();
+          ctx.arc(node.x!, node.y!, node.radius + ringWidth * 1.5, 0, 2 * Math.PI);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(node.x!, node.y!, node.radius + ringWidth * 3.5, 0, 2 * Math.PI);
+          ctx.stroke();
+        }
+
+        if (node.is_main_tip) {
+          // Ring in blue + diamond marker
+          ctx.strokeStyle = '#58a6ff';
+          ctx.beginPath();
+          ctx.arc(node.x!, node.y!, node.radius + ringWidth * 1.5, 0, 2 * Math.PI);
+          ctx.stroke();
+
+          // Diamond outside the ring
+          const d = node.radius + ringWidth * 4;
+          ctx.fillStyle = '#58a6ff';
+          ctx.beginPath();
+          ctx.moveTo(node.x!, node.y! - d);
+          ctx.lineTo(node.x! + d * 0.5, node.y!);
+          ctx.lineTo(node.x!, node.y! + d);
+          ctx.lineTo(node.x! - d * 0.5, node.y!);
+          ctx.closePath();
+          ctx.fill();
+          // Redraw node on top of diamond
+          this.drawNodeFill(node);
+        }
+      }
+    }
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+  }
+
+  private drawCanvasGraph(
+    minX: number, minY: number, maxX: number, maxY: number,
+    hasFilter: boolean, drawBorders: boolean, drawArrows: boolean,
+  ) {
+    const { ctx, transform } = this;
     const dimAlphaNode = 0.08;
     const dimAlphaLink = 0.05;
 
@@ -231,75 +350,7 @@ export class GraphRenderer {
       ctx.stroke();
     }
 
-    // === Hover highlight ring ===
-    // Drawn before special markers so special-node rings paint on top.
-    const hov = this.hoveredNode;
-    if (hov && hov.x !== undefined && hov.y !== undefined) {
-      const nx = hov.x!;
-      const ny = hov.y!;
-      if (nx >= minX && nx <= maxX && ny >= minY && ny <= maxY) {
-        const ringW = Math.max(0.6, 1.5 / transform.k);
-        // Inner bright ring
-        ctx.globalAlpha = 0.9;
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = ringW;
-        ctx.beginPath();
-        ctx.arc(nx, ny, hov.radius + ringW * 1.8, 0, 2 * Math.PI);
-        ctx.stroke();
-        // Outer soft halo
-        ctx.globalAlpha = 0.25;
-        ctx.lineWidth = ringW * 2.5;
-        ctx.beginPath();
-        ctx.arc(nx, ny, hov.radius + ringW * 4.5, 0, 2 * Math.PI);
-        ctx.stroke();
-      }
-    }
-
-    // === Draw special markers for root and tip nodes ===
-    if (drawBorders && specialNodes.length > 0) {
-      ctx.globalAlpha = 1.0;
-      const ringWidth = Math.max(0.8, 1.5 / transform.k);
-      ctx.lineWidth = ringWidth;
-
-      for (const node of specialNodes) {
-        const hi = hasFilter ? this.isNodeHighlighted(node) : true;
-        if (!hi) continue;
-
-        if (node.is_root) {
-          // Double ring in green
-          ctx.strokeStyle = '#3fb950';
-          ctx.beginPath();
-          ctx.arc(node.x!, node.y!, node.radius + ringWidth * 1.5, 0, 2 * Math.PI);
-          ctx.stroke();
-          ctx.beginPath();
-          ctx.arc(node.x!, node.y!, node.radius + ringWidth * 3.5, 0, 2 * Math.PI);
-          ctx.stroke();
-        }
-
-        if (node.is_main_tip) {
-          // Ring in blue + diamond marker
-          ctx.strokeStyle = '#58a6ff';
-          ctx.beginPath();
-          ctx.arc(node.x!, node.y!, node.radius + ringWidth * 1.5, 0, 2 * Math.PI);
-          ctx.stroke();
-
-          // Diamond outside the ring
-          const d = node.radius + ringWidth * 4;
-          ctx.fillStyle = '#58a6ff';
-          ctx.beginPath();
-          ctx.moveTo(node.x!, node.y! - d);
-          ctx.lineTo(node.x! + d * 0.5, node.y!);
-          ctx.lineTo(node.x!, node.y! + d);
-          ctx.lineTo(node.x! - d * 0.5, node.y!);
-          ctx.closePath();
-          ctx.fill();
-          // Redraw node on top of diamond
-          this.drawNodeFill(node);
-        }
-      }
-    }
-
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    return specialNodes;
   }
 
   findNodeAtPoint(clientX: number, clientY: number): SimNode | null {

@@ -104,3 +104,13 @@ test('edits during a tick survive its reply and reset discards late messages', (
   assert.equal(nodes[0].x, 0);
   assert.equal(layout.alpha, 0.04);
 });
+
+test('the last synchronous tick invalidates positions before rendering stops', () => {
+  const { nodes, links } = fixture(2);
+  const layout = new ForceLayout(nodes, links, () => {}, () => null);
+  layout.flush();
+  layout.reheat(0.001);
+  assert.equal(layout.tick(), true);
+  assert.equal(layout.moving, false);
+  assert.equal(layout.tick(), false);
+});

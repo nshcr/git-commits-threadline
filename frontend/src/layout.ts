@@ -190,13 +190,13 @@ export class ForceLayout {
     this.pinned = undefined;
   }
 
-  // A local tick needs another animation frame. Remote ticks wake the canvas
-  // on completion, so slow layouts never queue work or poll while idle.
+  // Return true only when positions changed synchronously. A worker reply
+  // notifies the renderer separately, so zoom alone never reuploads positions.
   tick(): boolean {
     if (!this.nodes.length || !this.moving || this.busy) return false;
     if (!this.worker) {
       this.engine.advance(this.nodes.length);
-      return this.moving;
+      return true;
     }
     const count = this.nodes.length;
     if (this.state.length < count * stride) {

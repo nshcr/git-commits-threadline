@@ -42,7 +42,7 @@ async function main() {
   mailmap.setEnabled(mailmapEnabled);
 
   // --- Setup rendering ---
-  const renderer = new GraphRenderer(canvas);
+  const renderer = new GraphRenderer(canvas, requestRender);
   let framePending = false;
   function requestRender() {
     if (framePending) return;
@@ -63,7 +63,7 @@ async function main() {
     meta.branches,
     meta.main_branch,
     () => {
-      renderer.invalidateQuadtree(forceGraph.layout.moving);
+      renderer.positionsChanged(forceGraph.layout.moving);
       requestRender();
     },
     mailmap,
@@ -135,7 +135,7 @@ async function main() {
     releaseDrag();
     forceGraph.reset();
     renderer.hoveredNode = null;
-    renderer.invalidateQuadtree();
+    renderer.positionsChanged();
     tooltip.hide();
     legend.reset();
   };
@@ -161,7 +161,7 @@ async function main() {
   animation.setCallbacks(
     addCommit,
     (...progress) => {
-      forceGraph.flush();
+      if (forceGraph.flush()) renderer.positionsChanged(true);
       requestRender();
       controls.updateProgress(...progress);
       legend.render();
@@ -216,6 +216,7 @@ async function main() {
     }
 
     forceGraph.flush();
+    renderer.positionsChanged(true);
     forceGraph.layout.reheat(0.3);
     requestRender();
 
@@ -244,9 +245,9 @@ async function main() {
     framePending = false;
     if (!loadingOverlay.classList.contains('hidden')) return;
     const { layout } = forceGraph;
-    if (layout.moving) {
-      if (layout.tick()) requestRender();
-      renderer.invalidateQuadtree(layout.moving);
+    if (layout.tick()) {
+      renderer.positionsChanged(layout.moving);
+      if (layout.moving) requestRender();
     }
     if (snapshotSettling && layout.alpha < 0.01) {
       snapshotSettling = false;
@@ -296,6 +297,7 @@ async function main() {
       (e.clientX - rect.left - t.x) / t.k,
       (e.clientY - rect.top - t.y) / t.k,
     );
+    renderer.positionsChanged(true);
     forceGraph.layout.reheat(0.1);
     requestRender();
   });
