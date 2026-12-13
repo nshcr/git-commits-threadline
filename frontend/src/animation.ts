@@ -135,6 +135,7 @@ export class AnimationController {
   stepForward(): void {
     if (this.burstCommits.length > 0) {
       this.drainBurst(Infinity);
+      this.emitProgress();
       return;
     }
     if (this.currentDayIndex < this.dayBuckets.length) {
@@ -153,6 +154,7 @@ export class AnimationController {
   seekTo(dayIndex: number): void {
     const wasPlaying = this.isPlaying;
     this.pause();
+    if (this.waiting) this.onWaiting?.(false);
     this.waiting = false;
     this.burstCommits = [];
     this.commitsSoFar = 0;
@@ -162,12 +164,14 @@ export class AnimationController {
       this.addDayBucket(i);
     }
     this.currentDayIndex = target;
+    // Seeking to the last day should leave it visible. Only an explicit Play replays it.
+    if (wasPlaying && target < this.dayBuckets.length) this.play();
     this.emitProgress();
-    if (wasPlaying) this.play();
   }
 
   stop(): void {
     this.pause();
+    if (this.waiting) this.onWaiting?.(false);
     this.waiting = false;
     this.burstCommits = [];
     this.commitsSoFar = 0;

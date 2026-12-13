@@ -7,7 +7,88 @@
   <link href="/src/index/style.css" rel="stylesheet"/>
 </head>
 <body>
-<div id="app"></div>
+<svg width="0" height="0" aria-hidden="true" class="symbols">
+  <symbol id="github" viewBox="0 0 16 16"><path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/></symbol>
+</svg>
+<main>
+  <header>
+    <h1>
+      <svg viewBox="0 0 36 36" width="36" height="36" fill="#0d1117" stroke-width="2.2" aria-hidden="true">
+        <path d="M8 30V6" stroke="#58a6ff"/>
+        <path d="M8 28C8 18 28 21 28 10" stroke="#3fb950" fill="none"/>
+        <circle cx="28" cy="9" r="4" stroke="#3fb950"/>
+        <g stroke="#58a6ff">
+          <circle cx="8" cy="6" r="4"/><circle cx="8" cy="18" r="4"/><circle cx="8" cy="30" r="4"/>
+        </g>
+      </svg>
+      Git Commits Threadline
+    </h1>
+    <a class="github" href="https://github.com/nshcr/git-commits-threadline" target="_blank" rel="noopener noreferrer">
+      <svg width="18" height="18" aria-hidden="true"><use href="#github"/></svg>
+      View on GitHub
+    </a>
+    <p>Open a repository to watch its commit history unfold or explore the full graph by branch and contributor.</p>
+  </header>
+
+  <section aria-labelledby="repos-title">
+    <h2 id="repos-title">Repositories <span class="section-count" aria-live="polite" aria-atomic="true"></span></h2>
+    <div class="toolbar">
+      <ui-input-group>
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+          <circle cx="8" cy="8" r="6"/><path d="m13 13 5 5"/>
+        </svg>
+        <ui-input>
+          <input id="search" type="search" aria-label="Filter repositories" placeholder="Filter repositories…" autocomplete="off" spellcheck="false"/>
+        </ui-input>
+        <ui-input-clear><button type="button" aria-label="Clear search">×</button></ui-input-clear>
+      </ui-input-group>
+      <ui-select id="sort-select" default-value="name">
+        <ui-select-trigger>
+          <button type="button" aria-label="Sort repositories">
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <path d="M2 5h9M2 10h6M2 15h4M15 3v14m-4-4 4 4 4-4"/>
+            </svg>
+            <ui-select-value></ui-select-value>
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <path d="m2 5 5 5 5-5"/>
+            </svg>
+          </button>
+        </ui-select-trigger>
+        <ui-select-content>
+          <ui-select-item value="name">Name A–Z</ui-select-item>
+          <ui-select-item value="commits">Most commits</ui-select-item>
+          <ui-select-item value="branches">Most branches</ui-select-item>
+          <ui-select-item value="authors">Most contributors</ui-select-item>
+        </ui-select-content>
+      </ui-select>
+    </div>
+    <p id="status" role="status">Loading repositories…</p>
+    <ul id="repo-list"></ul>
+    <template id="repo-template">
+      <li class="repo-row">
+        <a class="repo-link">
+          <span class="repo-name"></span>
+          <span class="repo-stats">
+            <span><strong class="commits"></strong> commits</span>
+            <span><strong class="branches"></strong> branches</span>
+            <span><strong class="authors"></strong> contributors</span>
+          </span>
+        </a>
+        <a class="repo-gh-link" target="_blank" rel="noopener noreferrer">
+          <svg width="18" height="18" aria-hidden="true"><use href="#github"/></svg>
+        </a>
+      </li>
+    </template>
+  </section>
+
+  <aside>
+    <strong>Add your repository</strong>
+    <p>Submit a pull request with your repository in <code>repos.yml</code>. CI will build and publish the graph automatically.
+      <a href="https://github.com/nshcr/git-commits-threadline?tab=readme-ov-file#contributing" target="_blank" rel="noopener noreferrer">Contributing guide →</a>
+    </p>
+  </aside>
+</main>
+<footer>© 2026 <a href="https://github.com/nshcr">Junius Chen (nshcr)</a> · MIT License</footer>
 <script src="/src/index/main.ts" type="module"></script>
 </body>
 </html>

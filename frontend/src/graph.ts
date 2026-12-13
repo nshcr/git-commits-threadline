@@ -6,8 +6,8 @@ import type { BranchInfo, CommitNode, SimLink, SimNode } from './types';
 
 export class ForceGraph {
   simulation: d3.Simulation<SimNode, SimLink>;
-  nodes: SimNode[] = [];
-  links: SimLink[] = [];
+  readonly nodes: SimNode[] = [];
+  readonly links: SimLink[] = [];
   private nodeMap = new Map<string, SimNode>();
   private branchColorMap = new Map<string, string>();
   private mainBranch: string;
@@ -41,7 +41,7 @@ export class ForceGraph {
       .force(
         'link',
         d3
-          .forceLink<SimNode, SimLink>([])
+          .forceLink<SimNode, SimLink>(this.links)
           .id((d) => d.hash)
           .distance(25)
           .strength(0.5)
@@ -51,10 +51,11 @@ export class ForceGraph {
       .force('center', d3.forceCenter(width / 2, height / 2).strength(0.005))
       .alphaDecay(0.03)
       .velocityDecay(0.35)
+      .alpha(0)
       .stop();
   }
 
-  addCommit(commit: CommitNode): void {
+  addCommit(commit: CommitNode): SimNode | undefined {
     if (this.nodeMap.has(commit.hash)) return;
 
     const node = this.createNode(commit, this.spawnX(), this.spawnY());
@@ -99,6 +100,7 @@ export class ForceGraph {
     }
 
     this.dirty = true;
+    return node;
   }
 
   addAllCommits(commits: CommitNode[]): void {
@@ -140,13 +142,13 @@ export class ForceGraph {
     this.dirty = false;
 
     if (this.pendingLinks.length > 0) {
-      this.links.push(...this.pendingLinks);
+      // A full snapshot can exceed the engine's function argument limit.
+      for (const link of this.pendingLinks) this.links.push(link);
       this.pendingLinks.length = 0;
     }
 
+    // nodes() reinitializes all forces, including the shared links array.
     this.simulation.nodes(this.nodes);
-    const linkForce = this.simulation.force('link') as d3.ForceLink<SimNode, SimLink>;
-    linkForce.links(this.links);
 
     const n = this.nodes.length;
     const charge = this.simulation.force('charge') as d3.ForceManyBody<SimNode>;
@@ -160,17 +162,20 @@ export class ForceGraph {
       charge.strength(-35).distanceMax(150);
     }
 
-    this.simulation.alpha(Math.min(0.12, this.simulation.alpha() + 0.04)).restart();
+    this.simulation.alpha(Math.min(0.12, this.simulation.alpha() + 0.04));
   }
 
-  tick(n = 1): void {
-    for (let i = 0; i < n; i++) {
-      this.simulation.tick();
-    }
+  // The canvas frame drives the simulation. Include the tick D3 would
+  // otherwise run on its own timer, even for the largest graphs.
+  tickFrame(): boolean {
+    const n = this.nodes.length;
+    if (!n || this.simulation.alpha() < this.simulation.alphaMin()) return false;
+    this.simulation.tick(n < 1000 ? 4 : n < 5000 ? 3 : n < 15000 ? 2 : 1);
+    return true;
   }
 
   reheat(alpha = 0.1): void {
-    this.simulation.alpha(alpha).restart();
+    this.simulation.alpha(alpha);
   }
 
   resize(width: number, height: number): void {
@@ -189,9 +194,7 @@ export class ForceGraph {
     this.deferredLinks.clear();
     this.nodeIndex = 0;
     this.dirty = false;
-    this.simulation.nodes([]);
-    (this.simulation.force('link') as d3.ForceLink<SimNode, SimLink>).links([]);
-    this.simulation.stop();
+    this.simulation.nodes([]).alpha(0);
   }
 
   getNode(hash: string): SimNode | undefined {

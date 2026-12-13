@@ -1,0 +1,208 @@
+#controls {
+    position: absolute;
+    z-index: 10;
+    inset: auto 0 0;
+    display: flex;
+    align-items: center;
+    padding: 10px 18px max(10px, env(safe-area-inset-bottom));
+    gap: 16px;
+    border-top: 1px solid #30363d;
+    background: rgb(13 17 23 / 90%);
+    backdrop-filter: blur(12px);
+    color: #b1bac4;
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+#controls svg {
+    width: 16px;
+    height: 16px;
+    fill: currentColor;
+}
+
+#mode-toggle, ui-toolbar, #speed-label {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+}
+
+#mode-toggle {
+    padding: 3px;
+    border: 1px solid #30363d;
+    border-radius: 8px;
+    background: #161b22;
+}
+
+ui-segmented-control-item, ui-toolbar button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 32px;
+    gap: 6px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    user-select: none;
+}
+
+ui-segmented-control-item {
+    font-weight: 500;
+    padding-inline: 10px;
+}
+
+#mode-toggle svg {
+    width: 12px;
+    height: 12px;
+}
+
+ui-toolbar button {
+    width: 34px;
+}
+
+ui-toolbar button:hover, ui-segmented-control-item:hover {
+    color: white;
+    background: #21262d;
+}
+
+ui-segmented-control-item[data-checked] {
+    background: #303b4b;
+    color: #f0f6fc;
+}
+
+#play-btn {
+    background: #58a6ff;
+    color: #0d1117;
+}
+
+#play-btn:hover {
+    background: #79c0ff;
+}
+
+#play-btn[data-playing] .play, #play-btn:not([data-playing]) .pause,
+#controls.snapshot :is(ui-toolbar, #progress-wrap, #date-display, #speed-label) {
+    display: none;
+}
+
+#progress-wrap {
+    flex: 1;
+    min-width: 64px;
+}
+
+ui-slider-control {
+    display: flex;
+    align-items: center;
+    height: 32px;
+    padding-inline: 6px;
+    touch-action: none;
+    cursor: pointer;
+}
+
+ui-slider-track {
+    width: 100%;
+    height: 5px;
+    background: #30363d;
+    border-radius: 8px;
+}
+
+ui-slider-indicator {
+    height: 100%;
+    background: #58a6ff;
+    border-radius: inherit;
+}
+
+ui-slider-thumb {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: #f0f6fc;
+    box-shadow: 0 0 0 1px #0d1117;
+}
+
+ui-slider-thumb[data-dragging], ui-slider-thumb:has(:focus-visible) {
+    outline: 2px solid #58a6ff;
+    outline-offset: 2px;
+}
+
+#commit-counter {
+    color: #e6edf3;
+}
+
+#date-display {
+    min-width: 10ch;
+    text-align: center;
+}
+
+#speed-label {
+    gap: 6px;
+}
+
+#speed-slider {
+    width: 92px;
+}
+
+#speed-value {
+    width: 4ch;
+    text-align: right;
+}
+
+@media (max-width: 920px) {
+    #controls {
+        flex-wrap: wrap;
+        gap: 4px 12px;
+        justify-content: space-between;
+        padding: 6px 12px max(6px, env(safe-area-inset-bottom));
+    }
+
+    #progress-wrap {
+        order: 1;
+        flex-basis: 100%;
+    }
+
+    #date-display, #commit-counter {
+        order: 2;
+    }
+
+    #speed-label {
+        order: 3;
+    }
+}
+
+@media (max-width: 610px) {
+    #controls {
+        gap: 2px 6px;
+        padding-inline: 8px;
+        font-size: 12px;
+    }
+
+    ui-segmented-control-item {
+        padding-inline: 7px;
+    }
+
+    ui-toolbar button {
+        width: 30px;
+    }
+
+    #speed-slider {
+        width: 70px;
+    }
+
+    #controls.snapshot #snapshot-status {
+        order: 3;
+        justify-content: center;
+        width: 100%;
+        min-height: 28px;
+    }
+}
+
+@media (max-width: 390px) {
+    #mode-toggle svg, #speed-label > .speed-caption {
+        display: none;
+    }
+
+    #speed-label {
+        gap: 2px;
+    }
+}

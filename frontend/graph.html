@@ -7,63 +7,89 @@
   <link href="/src/style.css" rel="stylesheet"/>
 </head>
 <body>
-<div id="app">
-  <canvas id="graph-canvas"></canvas>
-  <div id="controls">
-    <div id="mode-toggle">
-      <button class="mode-btn mode-btn-active" id="mode-animate-btn" title="Animation mode — play commits step by step">
-        <svg fill="currentColor" height="11" viewBox="0 0 16 16" width="11">
-          <polygon points="3,2 13,8 3,14"/>
-        </svg>
-        Animate
-      </button>
-      <button class="mode-btn" id="mode-snapshot-btn" title="Final state — show completed graph instantly">
-        <svg fill="currentColor" height="11" viewBox="0 0 16 16" width="11">
-          <circle cx="4" cy="4" r="1.8"/>
-          <circle cx="12" cy="4" r="1.8"/>
-          <circle cx="4" cy="12" r="1.8"/>
-          <circle cx="12" cy="12" r="1.8"/>
-          <circle cx="8" cy="8" r="1.8"/>
-        </svg>
-        Final
-      </button>
-    </div>
-    <button class="ctrl-btn" id="play-btn" title="Play/Pause (Space)">&#9654;</button>
-    <button class="ctrl-btn" id="stop-btn" title="Stop">&#9632;</button>
-    <button class="ctrl-btn" id="step-back-btn" title="Step Back">&#9664;&#9664;</button>
-    <button class="ctrl-btn" id="step-fwd-btn" title="Step Forward">&#9654;&#9654;</button>
-    <div id="progress-wrap">
-      <div id="progress-bar"></div>
-    </div>
-    <span id="commit-counter">0 / 0</span>
-    <span id="date-display"></span>
-    <label id="speed-label">
-      Speed:
-      <input id="speed-slider" max="20" min="1" step="1" type="range" value="2"/>
-      <span id="speed-value">1.0x</span>
-    </label>
-    <span id="snapshot-status">
-          <span id="snapshot-dot"></span>
-          <span id="snapshot-label">Settling&#8230;</span>
-        </span>
-  </div>
-  <div class="hidden" id="tooltip"></div>
-  <a href="../" id="back-btn" title="Back to index">&#8592;</a>
+<main id="app">
+  <canvas id="graph-canvas" aria-label="Commit history graph"></canvas>
+  <a href="../" id="back-btn" title="Back to repositories" aria-label="Back to repositories">←</a>
   <div id="legend"></div>
-  <div id="play-hint">Press Space or click here to start</div>
+  <button id="play-hint" class="hidden">Press <kbd>Space</kbd> or click to play</button>
+  <section id="controls" aria-label="Graph controls" inert>
+    <ui-segmented-control id="mode-toggle" default-value="animate" aria-label="Graph mode">
+      <ui-segmented-control-item value="animate" id="mode-animate-btn">
+        <svg aria-hidden="true" viewBox="0 0 16 16"><path d="M3 2l10 6-10 6z"/></svg>
+        Animate
+      </ui-segmented-control-item>
+      <ui-segmented-control-item value="snapshot" id="mode-snapshot-btn">
+        <svg aria-hidden="true" viewBox="0 0 16 16"><path d="M2 2h4v4H2zm8 0h4v4h-4zM2 10h4v4H2zm8 0h4v4h-4z"/></svg>
+        Final
+      </ui-segmented-control-item>
+    </ui-segmented-control>
+    <ui-toolbar aria-label="Playback">
+      <ui-toolbar-button>
+        <button id="step-back-btn" title="Previous day (←)" aria-label="Previous day">
+          <svg aria-hidden="true" viewBox="0 0 16 16"><path d="M2 2h2v12H2zm12 0L5 8l9 6z"/></svg>
+        </button>
+      </ui-toolbar-button>
+      <ui-toolbar-button>
+        <button id="play-btn" title="Play (Space)" aria-label="Play">
+          <svg aria-hidden="true" viewBox="0 0 16 16">
+            <path class="play" d="M3 1l11 7-11 7z"/>
+            <path class="pause" d="M3 2h4v12H3zm6 0h4v12H9z"/>
+          </svg>
+        </button>
+      </ui-toolbar-button>
+      <ui-toolbar-button>
+        <button id="step-fwd-btn" title="Next day (→)" aria-label="Next day">
+          <svg aria-hidden="true" viewBox="0 0 16 16"><path d="M12 2h2v12h-2zM2 2l9 6-9 6z"/></svg>
+        </button>
+      </ui-toolbar-button>
+      <ui-toolbar-button>
+        <button id="stop-btn" title="Stop and reset" aria-label="Stop and reset">
+          <svg aria-hidden="true" viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="1"/></svg>
+        </button>
+      </ui-toolbar-button>
+    </ui-toolbar>
+    <ui-slider id="progress-wrap" min="0" max="1" step="1" default-value="0">
+      <ui-slider-control>
+        <ui-slider-track>
+          <ui-slider-indicator></ui-slider-indicator>
+          <ui-slider-thumb aria-label="Commit day"></ui-slider-thumb>
+        </ui-slider-track>
+      </ui-slider-control>
+    </ui-slider>
+    <span id="commit-counter" aria-label="Commits">0 / 0</span>
+    <span id="date-display"></span>
+    <div id="speed-label">
+      <span class="speed-caption">Speed</span>
+      <ui-slider id="speed-slider" min="0.5" max="10" step="0.5" default-value="1">
+        <ui-slider-control>
+          <ui-slider-track>
+            <ui-slider-indicator></ui-slider-indicator>
+            <ui-slider-thumb aria-label="Playback speed"></ui-slider-thumb>
+          </ui-slider-track>
+        </ui-slider-control>
+      </ui-slider>
+      <span id="speed-value">1×</span>
+    </div>
+    <span id="snapshot-status" role="status">
+      <span id="snapshot-dot"></span>
+      <span id="snapshot-label"></span>
+    </span>
+  </section>
+  <div class="hidden" id="tooltip"></div>
   <div id="loading-overlay">
     <div id="loading-spinner"></div>
-    <div id="loading-text">Loading graph data&#8230;</div>
-    <div id="loading-progress-wrap">
-      <div id="loading-progress-bar"></div>
-    </div>
+    <div id="loading-text" role="status">Loading graph data…</div>
+    <ui-progress id="loading-progress-wrap" class="hidden" aria-label="Loading commit chunks">
+      <ui-progress-track><ui-progress-indicator></ui-progress-indicator></ui-progress-track>
+    </ui-progress>
     <div id="loading-progress-text"></div>
+    <a href="../" hidden>Back to repositories</a>
   </div>
-  <div class="hidden" id="chunk-indicator">
+  <div class="hidden" id="chunk-indicator" role="status">
     <span id="chunk-dot"></span>
-    Loading data&#8230;
+    Loading data…
   </div>
-</div>
+</main>
 <script src="/src/main.ts" type="module"></script>
 </body>
 </html>

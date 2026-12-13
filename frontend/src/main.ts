@@ -1,51 +1,36 @@
+import '@ui-sdk/web/progress';
 import * as d3 from 'd3';
 import { AnimationController } from './animation';
 import { fetchMeta } from './api';
 import { ChunkLoader } from './chunk-loader';
 import { getAuthorColorByEmail } from './colors';
+import { bindControls } from './controls';
 import { ForceGraph } from './graph';
 import { DynamicLegend } from './legend';
 import { MailmapResolver } from './mailmap';
 import { GraphRenderer } from './renderer';
 import { Tooltip } from './tooltip';
-import type { GraphMeta, SimNode } from './types';
+import type { CommitNode, GraphMeta, SimNode } from './types';
 
 async function main() {
   const mailmapPrefKey = 'legend-mailmap-enabled';
   const canvas = document.getElementById('graph-canvas') as HTMLCanvasElement;
-  const playBtn = document.getElementById('play-btn') as HTMLButtonElement;
-  const stopBtn = document.getElementById('stop-btn') as HTMLButtonElement;
-  const stepBackBtn = document.getElementById('step-back-btn') as HTMLButtonElement;
-  const stepFwdBtn = document.getElementById('step-fwd-btn') as HTMLButtonElement;
-  const progressWrap = document.getElementById('progress-wrap') as HTMLDivElement;
-  const progressBar = document.getElementById('progress-bar') as HTMLDivElement;
-  const commitCounter = document.getElementById('commit-counter') as HTMLSpanElement;
-  const dateDisplay = document.getElementById('date-display') as HTMLSpanElement;
-  const speedSlider = document.getElementById('speed-slider') as HTMLInputElement;
-  const speedValue = document.getElementById('speed-value') as HTMLSpanElement;
   const tooltipEl = document.getElementById('tooltip') as HTMLDivElement;
   const legendEl = document.getElementById('legend') as HTMLDivElement;
-  const playHint = document.getElementById('play-hint');
   const backBtn = document.getElementById('back-btn') as HTMLAnchorElement;
-  const modeAnimateBtn = document.getElementById('mode-animate-btn') as HTMLButtonElement;
-  const modeSnapshotBtn = document.getElementById('mode-snapshot-btn') as HTMLButtonElement;
-  const controlsEl = document.getElementById('controls') as HTMLDivElement;
   const snapshotDot = document.getElementById('snapshot-dot') as HTMLSpanElement;
   const snapshotLabel = document.getElementById('snapshot-label') as HTMLSpanElement;
   const loadingOverlay = document.getElementById('loading-overlay') as HTMLDivElement;
   const loadingText = document.getElementById('loading-text') as HTMLDivElement;
-  const loadingProgressWrap = document.getElementById('loading-progress-wrap') as HTMLDivElement;
-  const loadingProgressBar = document.getElementById('loading-progress-bar') as HTMLDivElement;
+  const loadingProgress = loadingOverlay.querySelector('ui-progress')!;
   const loadingProgressText = document.getElementById('loading-progress-text') as HTMLDivElement;
   const chunkIndicator = document.getElementById('chunk-indicator') as HTMLDivElement;
 
   // --- Phase 1: Fetch metadata ---
   loadingText.textContent = 'Loading metadata\u2026';
-  loadingProgressWrap.classList.add('hidden');
   const meta: GraphMeta = await fetchMeta();
   const repoDisplayName = getRepoDisplayName(meta);
   document.title = `${ repoDisplayName } - Git Commits Threadline`;
-  commitCounter.textContent = `0 / ${ meta.total_commits.toLocaleString() }`;
 
   const chunkLoader = new ChunkLoader(meta.chunks);
   const mailmap = new MailmapResolver(meta.mailmap);
@@ -58,7 +43,17 @@ async function main() {
 
   // --- Setup rendering ---
   const renderer = new GraphRenderer(canvas);
-  const resizeCanvas = () => renderer.resize(window.innerWidth, window.innerHeight);
+  let framePending = false;
+  function requestRender() {
+    if (framePending) return;
+    framePending = true;
+    requestAnimationFrame(renderFrame);
+  }
+  renderer.zoomBehavior.on('zoom.render', requestRender);
+  const resizeCanvas = () => {
+    renderer.resize(window.innerWidth, window.innerHeight);
+    requestRender();
+  };
   resizeCanvas();
   window.addEventListener('resize', resizeCanvas);
 
@@ -107,7 +102,6 @@ async function main() {
       branches: active.branches,
       authors: remappedAuthors,
     });
-    renderer.invalidateQuadtree();
   };
 
   legend = new DynamicLegend(
@@ -116,6 +110,7 @@ async function main() {
     meta.branches,
     (filter) => {
       renderer.highlightFilter = filter;
+      requestRender();
     },
     () => animation.getIsPlaying(),
     (side) => {
@@ -134,56 +129,49 @@ async function main() {
 
   const resetGraph = () => {
     forceGraph.reset();
-    renderer.nodes = [];
-    renderer.links = [];
+    renderer.hoveredNode = null;
+    renderer.invalidateQuadtree();
+    tooltip.hide();
     legend.reset();
   };
 
   // --- Mode state ---
-  let mode: 'animate' | 'snapshot' = 'animate';
   let snapshotSettling = false;
   let snapshotDateRange = '';
-  let chunkStreamingStarted = false;
 
-  // --- Animation callbacks ---
-  animation.setCallbacks(
-    (commit) => {
-      forceGraph.addCommit(commit);
-      legend.trackCommit(commit);
-    },
-    (_dayIndex, totalDays, commitsSoFar, totalCommits, dateLabel) => {
-      const dayIdx = animation.getCurrentDayIndex();
-      const pct = totalDays > 0 ? (dayIdx / totalDays) * 100 : 0;
-      progressBar.style.width = `${ pct }%`;
-      commitCounter.textContent = `${ commitsSoFar.toLocaleString() } / ${ totalCommits.toLocaleString() }`;
-      dateDisplay.textContent = formatDateLabel(dateLabel);
-      playBtn.innerHTML = animation.getIsPlaying() ? '&#9646;&#9646;' : '&#9654;';
-      legend.render();
-    },
-    resetGraph,
-    (waiting) => {
-      chunkIndicator.classList.toggle('hidden', !waiting);
-    },
-  );
+  function addCommit(commit: CommitNode) {
+    const node = forceGraph.addCommit(commit);
+    if (node) legend.trackCommit(node);
+  }
 
   // --- Phase 2: Fetch first chunk, then show UI ---
   loadingText.textContent = 'Loading initial data\u2026';
   const firstChunk = await chunkLoader.fetch(0);
   animation.appendCommits(firstChunk);
 
-  // Prefetch next chunks
-  chunkLoader.prefetch(1, 3);
-
+  const controls = bindControls(animation, () => legend.clearFilter(), async (snapshot) => {
+    snapshotSettling = false;
+    if (snapshot) await switchToSnapshot().catch(showError);
+  });
+  animation.setCallbacks(
+    addCommit,
+    (...progress) => {
+      forceGraph.flush();
+      requestRender();
+      controls.updateProgress(...progress);
+      legend.render();
+    },
+    resetGraph,
+    (waiting) => chunkIndicator.classList.toggle('hidden', !waiting),
+  );
   loadingOverlay.classList.add('hidden');
-  if (playHint) playHint.classList.remove('hidden');
 
-  // --- Background chunk streaming for animate mode ---
   async function startChunkStreaming() {
-    if (chunkStreamingStarted) return;
-    chunkStreamingStarted = true;
+    chunkLoader.prefetch(1, 3);
     for (let i = 1; i < chunkLoader.totalChunks; i++) {
       const commits = await chunkLoader.fetch(i);
       animation.appendCommits(commits);
+      controls.updateRange();
       // Prefetch upcoming chunks
       chunkLoader.prefetch(i + 1, 3);
     }
@@ -191,23 +179,20 @@ async function main() {
   }
 
   // Start streaming immediately in background
-  startChunkStreaming();
+  startChunkStreaming().catch((err) => {
+    animation.pause();
+    showError(err);
+  });
 
   // --- Mode switching ---
   async function switchToSnapshot() {
-    mode = 'snapshot';
-    modeAnimateBtn.classList.remove('mode-btn-active');
-    modeSnapshotBtn.classList.add('mode-btn-active');
-    controlsEl.classList.add('snapshot');
-    if (playHint) playHint.classList.add('hidden');
+    legendEl.inert = true;
     chunkIndicator.classList.add('hidden');
-
-    animation.stop();
 
     // Show loading overlay with progress bar
     loadingText.textContent = 'Loading all commits\u2026';
-    loadingProgressWrap.classList.remove('hidden');
-    loadingProgressBar.style.width = '0%';
+    loadingProgress.classList.remove('hidden');
+    loadingProgress.value = 0;
     loadingProgressText.textContent = '';
     loadingOverlay.classList.remove('hidden');
 
@@ -217,23 +202,22 @@ async function main() {
       6,
       (_index, commits) => {
         for (const commit of commits) {
-          forceGraph.addCommit(commit);
-          legend.trackCommit(commit);
+          addCommit(commit);
         }
       },
       (loaded, total) => {
-        const pct = (loaded / total) * 100;
-        loadingProgressBar.style.width = `${ pct }%`;
+        loadingProgress.value = (loaded / total) * 100;
         loadingProgressText.textContent = `${ loaded } / ${ total } chunks`;
       },
     );
 
     forceGraph.flush();
     forceGraph.reheat(0.3);
+    requestRender();
 
     loadingOverlay.classList.add('hidden');
 
-    commitCounter.textContent = `${ meta.total_commits.toLocaleString() } commits`;
+    legendEl.inert = false;
     snapshotDot.classList.remove('settled');
     snapshotLabel.textContent = 'Settling\u2026';
     snapshotSettling = true;
@@ -252,31 +236,12 @@ async function main() {
     legend.render();
   }
 
-  function switchToAnimate() {
-    mode = 'animate';
-    modeAnimateBtn.classList.add('mode-btn-active');
-    modeSnapshotBtn.classList.remove('mode-btn-active');
-    controlsEl.classList.remove('snapshot');
-    snapshotSettling = false;
-    animation.stop();
-    if (playHint) playHint.classList.remove('hidden');
-  }
-
-  function handlePlay() {
-    if (mode === 'snapshot') return;
-    if (playHint && !playHint.classList.contains('hidden')) {
-      playHint.classList.add('hidden');
+  function renderFrame() {
+    framePending = false;
+    if (forceGraph.tickFrame()) {
+      renderer.invalidateQuadtree();
+      requestRender();
     }
-    legend.clearFilter();
-    animation.togglePlay();
-  }
-
-  // --- Render loop ---
-  function renderLoop() {
-    forceGraph.flush();
-    const n = forceGraph.nodes.length;
-    const ticks = n < 1000 ? 3 : n < 5000 ? 2 : n < 15000 ? 1 : 0;
-    if (ticks > 0 && forceGraph.simulation.alpha() > 0.001) forceGraph.tick(ticks);
     if (snapshotSettling && forceGraph.simulation.alpha() < 0.01) {
       snapshotSettling = false;
       snapshotDot.classList.add('settled');
@@ -284,12 +249,8 @@ async function main() {
     }
     renderer.nodes = forceGraph.nodes;
     renderer.links = forceGraph.links;
-    renderer.invalidateQuadtree();
     renderer.render();
-    requestAnimationFrame(renderLoop);
   }
-
-  renderLoop();
 
   // --- Drag support ---
   let draggedNode: SimNode | null = null;
@@ -329,6 +290,7 @@ async function main() {
     draggedNode.fx = (e.clientX - rect.left - t.x) / t.k;
     draggedNode.fy = (e.clientY - rect.top - t.y) / t.k;
     forceGraph.reheat(0.1);
+    requestRender();
   });
 
   canvas.addEventListener('pointerup', () => {
@@ -341,90 +303,10 @@ async function main() {
     // hoveredNode will be re-evaluated naturally on the next mousemove.
   });
 
-  // --- Controls ---
-  if (playHint) playHint.addEventListener('click', () => handlePlay());
-  playBtn.addEventListener('click', () => handlePlay());
-  stopBtn.addEventListener('click', () => animation.stop());
-  stepBackBtn.addEventListener('click', () => {
-    animation.stepBackward();
-    forceGraph.flush();
-  });
-  stepFwdBtn.addEventListener('click', () => {
-    animation.stepForward();
-    forceGraph.flush();
-  });
-
-  speedSlider.addEventListener('input', () => {
-    const multiplier = parseInt(speedSlider.value, 10) / 2;
-    animation.setSpeed(multiplier);
-    speedValue.textContent = formatSpeed(multiplier);
-  });
-
-  modeAnimateBtn.addEventListener('click', () => {
-    if (mode !== 'animate') switchToAnimate();
-  });
-  modeSnapshotBtn.addEventListener('click', () => {
-    if (mode !== 'snapshot') switchToSnapshot();
-  });
-
-  // --- Progress bar drag ---
-  let isSeeking = false;
-  let seekRafPending = false;
-
-  function seekFromEvent(e: MouseEvent) {
-    const rect = progressWrap.getBoundingClientRect();
-    const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const targetDay = Math.floor(pct * animation.getTotalDays());
-    if (seekRafPending) return;
-    seekRafPending = true;
-    requestAnimationFrame(() => {
-      animation.seekTo(targetDay);
-      forceGraph.flush();
-      seekRafPending = false;
-    });
-  }
-
-  progressWrap.addEventListener('mousedown', (e) => {
-    if (e.button !== 0) return;
-    isSeeking = true;
-    document.body.classList.add('seeking');
-    seekFromEvent(e);
-  });
-  document.addEventListener('mousemove', (e) => {
-    if (isSeeking) seekFromEvent(e);
-  });
-  document.addEventListener('mouseup', () => {
-    if (isSeeking) {
-      isSeeking = false;
-      document.body.classList.remove('seeking');
-    }
-  });
-
-  // Keyboard
-  document.addEventListener('keydown', (e) => {
-    if (e.target instanceof HTMLInputElement) return;
-    if (mode === 'snapshot') return;
-    switch (e.code) {
-      case 'Space':
-        e.preventDefault();
-        handlePlay();
-        break;
-      case 'ArrowRight':
-        e.preventDefault();
-        animation.stepForward();
-        forceGraph.flush();
-        break;
-      case 'ArrowLeft':
-        e.preventDefault();
-        animation.stepBackward();
-        forceGraph.flush();
-        break;
-    }
-  });
-
   canvas.addEventListener('mousemove', (e) => {
     if (draggedNode || isDragging) return;
     const node = renderer.findNodeAtPoint(e.clientX, e.clientY);
+    if (renderer.hoveredNode !== node) requestRender();
     renderer.hoveredNode = node;
     if (node) {
       tooltip.show(node, e.clientX, e.clientY);
@@ -435,20 +317,10 @@ async function main() {
     }
   });
   canvas.addEventListener('mouseleave', () => {
+    if (renderer.hoveredNode) requestRender();
     renderer.hoveredNode = null;
     tooltip.hide();
   });
-}
-
-function formatSpeed(multiplier: number): string {
-  return multiplier % 1 === 0 ? `${ multiplier }x` : `${ multiplier.toFixed(1) }x`;
-}
-
-function formatDateLabel(dateLabel: string): string {
-  if (!dateLabel) return '';
-  const d = new Date(dateLabel + 'T00:00:00');
-  if (isNaN(d.getTime())) return dateLabel;
-  return d.toLocaleDateString();
 }
 
 function formatMonthYear(dateStr: string): string {
@@ -465,8 +337,19 @@ function getRepoDisplayName(meta: GraphMeta): string {
   return meta.repo_name;
 }
 
-main().catch((err) => {
-  console.error('Failed to initialize:', err);
-  const counter = document.getElementById('commit-counter');
-  if (counter) counter.textContent = `Error: ${ err.message }`;
-});
+function showError(err: unknown) {
+  console.error('Failed to load graph', err);
+  const overlay = document.getElementById('loading-overlay')!;
+  overlay.classList.remove('hidden');
+  document.getElementById('controls')!.inert = true;
+  document.getElementById('legend')!.inert = true;
+  document.getElementById('play-hint')!.classList.add('hidden');
+  document.getElementById('loading-spinner')!.hidden = true;
+  document.getElementById('loading-progress-wrap')!.classList.add('hidden');
+  document.getElementById('loading-progress-text')!.textContent = '';
+  document.getElementById('loading-text')!.textContent =
+    err instanceof Error ? err.message : 'Failed to load graph';
+  overlay.querySelector('a')!.hidden = false;
+}
+
+main().catch(showError);

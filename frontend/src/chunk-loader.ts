@@ -75,7 +75,9 @@ export class ChunkLoader {
     const end = Math.min(from + count, this.chunkInfos.length);
     for (let i = from; i < end; i++) {
       if (!this.loaded[i] && !this.pending.has(i)) {
-        this.fetch(i);
+        // The ordered reader awaits the same cached promise and reports failures.
+        // A later chunk can reject before that reader has reached it.
+        void this.fetch(i).catch(() => {});
       }
     }
   }

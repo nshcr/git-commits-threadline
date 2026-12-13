@@ -10,10 +10,11 @@ export default defineConfig({
   root: '.',
   build: {
     outDir: 'dist',
-    rollupOptions: {
+    license: { fileName: 'assets/licenses.md' },
+    rolldownOptions: {
       input: {
-        main: resolve(__dirname, 'index.html'),
-        graph: resolve(__dirname, 'graph.html'),
+        main: resolve(import.meta.dirname, 'index.html'),
+        graph: resolve(import.meta.dirname, 'graph.html'),
       },
     },
   },
