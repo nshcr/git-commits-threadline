@@ -20,7 +20,7 @@ export class GraphRenderer {
   private ctx: CanvasRenderingContext2D;
   private dpr = 1;
   private quadtree: d3.Quadtree<SimNode> | null = null;
-  private quadtreeDirty = true;
+  private moving = false;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -34,8 +34,9 @@ export class GraphRenderer {
       });
   }
 
-  invalidateQuadtree(): void {
-    this.quadtreeDirty = true;
+  invalidateQuadtree(moving = false): void {
+    this.quadtree = null;
+    this.moving = moving;
   }
 
   render(): void {
@@ -77,14 +78,13 @@ export class GraphRenderer {
     const dimLinksByColor = new Map<string, SimLink[]>();
 
     for (const link of this.links) {
-      const s = link.source as SimNode;
-      const t = link.target as SimNode;
+      const s = link.source;
+      const t = link.target;
       if (s.x === undefined || t.x === undefined) continue;
       if ((s.x! < minX && t.x! < minX) || (s.x! > maxX && t.x! > maxX) ||
         (s.y! < minY && t.y! < minY) || (s.y! > maxY && t.y! > maxY)) continue;
 
-      const hi = this.isLinkHighlighted(link);
-      const map = (hasFilter && !hi) ? dimLinksByColor : linksByColor;
+      const map = (hasFilter && !this.isLinkHighlighted(link)) ? dimLinksByColor : linksByColor;
       let arr = map.get(link.branch_color);
       if (!arr) {
         arr = [];
@@ -100,8 +100,8 @@ export class GraphRenderer {
         ctx.strokeStyle = color;
         ctx.beginPath();
         for (const link of links) {
-          const s = link.source as SimNode;
-          const t = link.target as SimNode;
+          const s = link.source;
+          const t = link.target;
           ctx.moveTo(s.x!, s.y!);
           ctx.lineTo(t.x!, t.y!);
         }
@@ -115,8 +115,8 @@ export class GraphRenderer {
       ctx.strokeStyle = color;
       ctx.beginPath();
       for (const link of links) {
-        const s = link.source as SimNode;
-        const t = link.target as SimNode;
+        const s = link.source;
+        const t = link.target;
         ctx.moveTo(s.x!, s.y!);
         ctx.lineTo(t.x!, t.y!);
       }
@@ -130,8 +130,8 @@ export class GraphRenderer {
       for (const [color, links] of linksByColor) {
         ctx.fillStyle = color;
         for (const link of links) {
-          const s = link.source as SimNode; // parent
-          const t = link.target as SimNode; // child
+          const s = link.source; // parent
+          const t = link.target; // child
           const dx = t.x! - s.x!;
           const dy = t.y! - s.y!;
           const len = Math.sqrt(dx * dx + dy * dy);
@@ -166,10 +166,9 @@ export class GraphRenderer {
 
       if (node.is_root || node.is_main_tip) specialNodes.push(node);
 
-      const hi = this.isNodeHighlighted(node);
-      const isDimmed = hasFilter && !hi;
+      const isDimmed = hasFilter && !this.isNodeHighlighted(node);
       const palette = (node.colors && node.colors.length > 0) ? node.colors : [node.color];
-      if (!isDimmed) {
+      if (drawBorders && !isDimmed) {
         highlightedNodes.push(node);
       }
       if (palette.length > 1) {
@@ -309,78 +308,49 @@ export class GraphRenderer {
     const cssY = clientY - rect.top;
     const [simX, simY] = this.transform.invert([cssX, cssY]);
 
-    if (this.quadtreeDirty || !this.quadtree) {
-      this.quadtree = d3
-        .quadtree<SimNode>()
-        .x((d) => d.x ?? 0)
-        .y((d) => d.y ?? 0)
-        .addAll(this.nodes);
-      this.quadtreeDirty = false;
+    const filter = this.highlightFilter;
+    const filtered = filter && (filter.branches.size || filter.authors.size);
+    let best: SimNode | null = null;
+    let bestScore = Infinity;
+    const consider = (node: SimNode) => {
+      const dx = simX - node.x!;
+      if (Math.abs(dx) >= node.radius) return;
+      const dy = simY - node.y!;
+      const d2 = dx * dx + dy * dy;
+      const r2 = node.radius * node.radius;
+      if (d2 >= r2) return;
+      // Prefer the most central hit relative to its own radius, with the
+      // same 20x priority for selected nodes in overlapping clusters.
+      const score = d2 / r2 / (filtered && this.isNodeHighlighted(node) ? 20 : 1);
+      if (score < bestScore) {
+        bestScore = score;
+        best = node;
+      }
+    };
+
+    // A moving graph invalidates its index every frame. A scan is cheaper
+    // than building a fresh quadtree for a single mouse event.
+    if (this.moving) {
+      // D3 chains coincident leaves in reverse insertion order.
+      for (let i = this.nodes.length - 1; i >= 0; i--) consider(this.nodes[i]);
+      return best;
     }
 
-    // MAX_RADIUS must cover the largest possible node radius (see computeRadius in graph.ts:
-    // base 2.5 + root bonus 3 + tip bonus 3 + child-count bonus max 3.5 = 12).
-    // simX/simY are already in simulation coordinates, so the search box uses sim units directly.
-    // The old code used `12 / transform.k` which is incorrect and made the search radius
-    // far too small at high zoom levels (k > 1), causing miss-hits on large nodes.
-    const MAX_RADIUS = 12;
-    const candidates: SimNode[] = [];
-
+    this.quadtree ??= d3.quadtree(this.nodes, node => node.x!, node => node.y!);
+    // In simulation units, including the root, tip and child-count bonuses.
+    const maxRadius = 12;
     this.quadtree.visit((quad, x0, y0, x1, y1) => {
-      if (x0 > simX + MAX_RADIUS || x1 < simX - MAX_RADIUS ||
-        y0 > simY + MAX_RADIUS || y1 < simY - MAX_RADIUS) {
-        return true;
-      }
-      if (!('length' in quad)) {
-        let q: d3.QuadtreeLeaf<SimNode> | undefined = quad as d3.QuadtreeLeaf<SimNode>;
-        while (q) {
-          const node = q.data;
-          const dx = simX - (node.x ?? 0);
-          const dy = simY - (node.y ?? 0);
-          const d2 = dx * dx + dy * dy;
-          if (d2 < node.radius * node.radius) {
-            candidates.push(node);
-          }
-          q = q.next;
+      if (x0 > simX + maxRadius || x1 < simX - maxRadius ||
+          y0 > simY + maxRadius || y1 < simY - maxRadius) return true;
+      if (!Array.isArray(quad)) {
+        let leaf: d3.QuadtreeLeaf<SimNode> | undefined = quad;
+        while (leaf) {
+          consider(leaf.data);
+          leaf = leaf.next;
         }
       }
       return false;
     });
-
-    if (candidates.length === 0) return null;
-    if (candidates.length === 1) return candidates[0];
-
-    // Tiebreak: normalised distance  d² / r²  (0 = dead-centre, ~1 = at the edge).
-    // The node that the cursor is most "central" relative to its own radius wins.
-    //
-    // Additionally, when a highlight filter is active, highlighted nodes receive a strong
-    // priority boost (their effective ratio is divided by HIGHLIGHT_BOOST) so that the cursor
-    // always snaps to a highlighted node when it overlaps with a dimmed one.  This matches
-    // user expectation: you selected a branch/author to inspect it — the hover should follow
-    // the highlighted set rather than randomly landing on dimmed neighbours.
-    const HIGHLIGHT_BOOST = 20; // highlighted node's ratio is divided by this → it wins unless
-                                // a non-highlighted node is essentially dead-centre (ratio < 1/20)
-    const effectiveRatio = (node: SimNode, d2: number): number => {
-      const base = d2 / (node.radius * node.radius);
-      const isActive = this.highlightFilter !== null &&
-        (this.highlightFilter.branches.size > 0 || this.highlightFilter.authors.size > 0);
-      return (isActive && this.isNodeHighlighted(node)) ? base / HIGHLIGHT_BOOST : base;
-    };
-
-    const dx0 = simX - (candidates[0].x ?? 0);
-    const dy0 = simY - (candidates[0].y ?? 0);
-    let best = candidates[0];
-    let bestRatio = effectiveRatio(best, dx0 * dx0 + dy0 * dy0);
-    for (let i = 1; i < candidates.length; i++) {
-      const n = candidates[i];
-      const dx = simX - (n.x ?? 0);
-      const dy = simY - (n.y ?? 0);
-      const ratio = effectiveRatio(n, dx * dx + dy * dy);
-      if (ratio < bestRatio) {
-        best = n;
-        bestRatio = ratio;
-      }
-    }
     return best;
   }
 
@@ -437,7 +407,7 @@ export class GraphRenderer {
     // "ghost links": a nshcr-authored node on master → a non-nshcr node on branch X
     // would satisfy branchOk (from target) AND authorOk (from source), making the
     // link appear highlighted even though both endpoints are correctly dimmed.
-    return this.isNodeHighlighted(link.source as SimNode) ||
-      this.isNodeHighlighted(link.target as SimNode);
+    return this.isNodeHighlighted(link.source) ||
+      this.isNodeHighlighted(link.target);
   }
 }

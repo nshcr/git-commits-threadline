@@ -62,6 +62,10 @@ async function main() {
     window.innerHeight,
     meta.branches,
     meta.main_branch,
+    () => {
+      renderer.invalidateQuadtree(forceGraph.layout.moving);
+      requestRender();
+    },
     mailmap,
   );
   forceGraph.setTotalCommits(meta.total_commits);
@@ -128,6 +132,7 @@ async function main() {
   const tooltip = new Tooltip(tooltipEl, meta.main_branch);
 
   const resetGraph = () => {
+    releaseDrag();
     forceGraph.reset();
     renderer.hoveredNode = null;
     renderer.invalidateQuadtree();
@@ -167,13 +172,9 @@ async function main() {
   loadingOverlay.classList.add('hidden');
 
   async function startChunkStreaming() {
-    chunkLoader.prefetch(1, 3);
-    for (let i = 1; i < chunkLoader.totalChunks; i++) {
-      const commits = await chunkLoader.fetch(i);
+    for await (const commits of chunkLoader.stream(1, 3)) {
       animation.appendCommits(commits);
       controls.updateRange();
-      // Prefetch upcoming chunks
-      chunkLoader.prefetch(i + 1, 3);
     }
     animation.setAllLoaded();
   }
@@ -198,21 +199,24 @@ async function main() {
 
     forceGraph.setTotalCommits(meta.total_commits);
 
-    await chunkLoader.fetchAll(
-      6,
-      (_index, commits) => {
-        for (const commit of commits) {
-          addCommit(commit);
-        }
-      },
-      (loaded, total) => {
-        loadingProgress.value = (loaded / total) * 100;
-        loadingProgressText.textContent = `${ loaded } / ${ total } chunks`;
-      },
-    );
+    const total = chunkLoader.totalChunks;
+    let loaded = 0;
+    let sliceStart = performance.now();
+    for await (const commits of chunkLoader.stream(0, 6)) {
+      for (const commit of commits) addCommit(commit);
+      loaded++;
+      loadingProgress.value = (loaded / total) * 100;
+      loadingProgressText.textContent = `${ loaded } / ${ total } chunks`;
+      // Cached promises finish in microtasks. Yield between batches so the
+      // browser can paint progress and process input during a large rebuild.
+      if (loaded < total && performance.now() - sliceStart >= 12) {
+        await new Promise(resolve => setTimeout(resolve, 0));
+        sliceStart = performance.now();
+      }
+    }
 
     forceGraph.flush();
-    forceGraph.reheat(0.3);
+    forceGraph.layout.reheat(0.3);
     requestRender();
 
     loadingOverlay.classList.add('hidden');
@@ -238,11 +242,13 @@ async function main() {
 
   function renderFrame() {
     framePending = false;
-    if (forceGraph.tickFrame()) {
-      renderer.invalidateQuadtree();
-      requestRender();
+    if (!loadingOverlay.classList.contains('hidden')) return;
+    const { layout } = forceGraph;
+    if (layout.moving) {
+      if (layout.tick()) requestRender();
+      renderer.invalidateQuadtree(layout.moving);
     }
-    if (snapshotSettling && forceGraph.simulation.alpha() < 0.01) {
+    if (snapshotSettling && layout.alpha < 0.01) {
       snapshotSettling = false;
       snapshotDot.classList.add('settled');
       snapshotLabel.textContent = snapshotDateRange;
@@ -254,7 +260,7 @@ async function main() {
 
   // --- Drag support ---
   let draggedNode: SimNode | null = null;
-  let isDragging = false;
+  let dragPointer: number | null = null;
 
   renderer.zoomBehavior.filter((event: Event) => {
     const e = event as PointerEvent | MouseEvent | WheelEvent;
@@ -269,13 +275,12 @@ async function main() {
   d3.select(canvas).call(renderer.zoomBehavior);
 
   canvas.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || draggedNode) return;
     const hit = renderer.findNodeAtPoint(e.clientX, e.clientY);
     if (!hit) return;
     draggedNode = hit;
-    isDragging = false;
-    hit.fx = hit.x;
-    hit.fy = hit.y;
+    dragPointer = e.pointerId;
+    forceGraph.layout.pin(hit.index!, hit.x!, hit.y!);
     canvas.setPointerCapture(e.pointerId);
     canvas.style.cursor = 'grabbing';
     tooltip.hide();
@@ -283,28 +288,32 @@ async function main() {
   });
 
   canvas.addEventListener('pointermove', (e) => {
-    if (!draggedNode) return;
-    isDragging = true;
+    if (!draggedNode || e.pointerId !== dragPointer) return;
     const t = renderer.transform;
     const rect = canvas.getBoundingClientRect();
-    draggedNode.fx = (e.clientX - rect.left - t.x) / t.k;
-    draggedNode.fy = (e.clientY - rect.top - t.y) / t.k;
-    forceGraph.reheat(0.1);
+    forceGraph.layout.pin(
+      draggedNode.index!,
+      (e.clientX - rect.left - t.x) / t.k,
+      (e.clientY - rect.top - t.y) / t.k,
+    );
+    forceGraph.layout.reheat(0.1);
     requestRender();
   });
 
-  canvas.addEventListener('pointerup', () => {
-    if (!draggedNode) return;
-    draggedNode.fx = null;
-    draggedNode.fy = null;
+  function releaseDrag(event?: PointerEvent) {
+    if (!draggedNode || (event && event.pointerId !== dragPointer)) return;
+    forceGraph.layout.release();
     draggedNode = null;
-    isDragging = false;
+    dragPointer = null;
     canvas.style.cursor = 'grab';
     // hoveredNode will be re-evaluated naturally on the next mousemove.
-  });
+  }
+  canvas.addEventListener('pointerup', releaseDrag);
+  canvas.addEventListener('pointercancel', releaseDrag);
+  canvas.addEventListener('lostpointercapture', releaseDrag);
 
   canvas.addEventListener('mousemove', (e) => {
-    if (draggedNode || isDragging) return;
+    if (draggedNode) return;
     const node = renderer.findNodeAtPoint(e.clientX, e.clientY);
     if (renderer.hoveredNode !== node) requestRender();
     renderer.hoveredNode = node;

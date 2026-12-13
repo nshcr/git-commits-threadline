@@ -103,5 +103,7 @@ export interface SimNode extends d3.SimulationNodeDatum {
 }
 
 export interface SimLink extends d3.SimulationLinkDatum<SimNode> {
+  source: SimNode;
+  target: SimNode;
   branch_color: string;
 }
