@@ -1,8 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
 
 use anyhow::{Context, Result};
+use gix::objs::commit::ref_iter::Token;
 use gix::revision::walk::Sorting;
 use gix::traverse::commit::simple::CommitTimeOrder;
 
@@ -37,23 +39,14 @@ const BRANCH_PALETTE: &[&str] = &[
     "#d63031", "#74b9ff", "#a3cb38", "#ff7675",
 ];
 
-struct RawCommit {
-    hash: String,
-    short_hash: String,
-    parent_hashes: Vec<String>,
-    authors: Vec<CommitAuthor>,
-    author_name: String,
-    author_email: String,
-    timestamp: i64,
-    author_date: String,
-    committer_name: String,
-    committer_email: String,
-    committer_date: String,
-    message: String,
-}
-
 pub fn build_graph(repo_path: &Path) -> Result<GraphData> {
-    let repo = gix::discover(repo_path).context("Failed to open git repository")?;
+    let mut repo = gix::discover(repo_path).context("Failed to open git repository")?;
+    // Time-ordered walks look up queued parents before visiting them.
+    // Reuse their decoded bytes without caching the entire history.
+    let commit_graph = repo.commit_graph_if_enabled().ok().flatten();
+    if commit_graph.is_none() {
+        repo.object_cache_size_if_unset(2 * 1024 * 1024);
+    }
     let mailmap = read_mailmap(repo_path);
 
     // Collect all branches (local + remote)
@@ -74,6 +67,7 @@ pub fn build_graph(repo_path: &Path) -> Result<GraphData> {
         branches_raw.push((name, oid));
     }
 
+    let mut branch_names: HashSet<_> = branches_raw.iter().map(|(name, _)| name.clone()).collect();
     // Remote branches (refs/remotes/*)
     let references = repo.references().context("Failed to access references")?;
     for reference in references
@@ -89,13 +83,15 @@ pub fn build_graph(repo_path: &Path) -> Result<GraphData> {
         if full.ends_with("/HEAD") {
             continue;
         }
-        let short = full.split('/').skip(1).collect::<Vec<_>>().join("/");
-        if branches_raw.iter().any(|(name, _)| *name == short) {
+        let short = full.split_once('/').map_or("", |(_, short)| short);
+        if branch_names.contains(short) {
             continue;
         }
+        branch_names.insert(full.clone());
         branches_raw.push((full, oid));
     }
 
+    drop(branch_names);
     if branches_raw.is_empty() {
         anyhow::bail!("No branches found in repository");
     }
@@ -104,87 +100,100 @@ pub fn build_graph(repo_path: &Path) -> Result<GraphData> {
     let main_branch_name = detect_main_branch(&repo, &branches_raw)?;
 
     // Walk all commits from all branch tips
-    let tip_ids: Vec<gix::ObjectId> = branches_raw.iter().map(|(_, id)| *id).collect();
+    let tip_ids = branches_raw.iter().map(|(_, id)| *id);
 
     let walk = repo
         .rev_walk(tip_ids)
+        .with_commit_graph(commit_graph)
         .sorting(Sorting::ByCommitTime(CommitTimeOrder::NewestFirst))
         .all()
         .context("Failed to start revision walk")?;
 
     // Collect all commits
-    let mut raw_commits: Vec<RawCommit> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut commits = Vec::new();
+    let mut indices = HashMap::new();
+    // Author, committer and branch strings repeat throughout long histories.
+    let mut strings = HashSet::new();
+    let default_branch: Rc<str> = Rc::from(main_branch_name.as_str());
 
     for info in walk {
         let info = info.context("Failed to read commit during walk")?;
-        let hash = info.id.to_string();
-        if !seen.insert(hash.clone()) {
+        let std::collections::hash_map::Entry::Vacant(entry) = indices.entry(info.id) else {
             continue;
-        }
-        let short_hash = hash[..7].to_string();
-        let parent_hashes: Vec<String> = info.parent_ids.iter().map(|id| id.to_string()).collect();
-        let timestamp = info.commit_time.unwrap_or(0) as i64;
+        };
+        entry.insert(commits.len());
+        let hash = info.id;
+        let short_hash = hash.to_hex_with_len(7).to_string();
+        let parent_hashes = info.parent_ids;
+        let timestamp = info.commit_time.unwrap_or(0);
 
         let commit = repo
             .find_commit(info.id)
             .context("Failed to find commit object")?;
-        let author = commit.author().context("Failed to read author")?;
-        let author_name = author.name.to_string();
-        let author_email = author.email.to_string();
+        // Continue through the headers once, including on signed commits.
+        let mut tokens = commit.iter();
+        let author = loop {
+            if let Token::Author { signature } = tokens
+                .next()
+                .context("Missing author")?
+                .context("Failed to read author")?
+            {
+                break signature.trim();
+            }
+        };
+        let author_name = intern(&mut strings, &String::from_utf8_lossy(author.name));
+        let author_email = String::from_utf8_lossy(author.email);
         let author_date = format_timestamp(author.seconds());
 
-        let committer = commit.committer().context("Failed to read committer")?;
-        let committer_name = committer.name.to_string();
-        let committer_email = committer.email.to_string();
-        let committer_date = format_timestamp(committer.seconds());
-
-        let (message, trailer_co_authors) = match commit.message() {
-            Ok(m) => {
-                let message = m.title.to_string().trim().to_string();
-                let mut parsed: Vec<CommitAuthor> = Vec::new();
-                if let Some(body) = m.body() {
-                    for trailer in body.trailers().co_authored_by() {
-                        let value = String::from_utf8_lossy(trailer.value.as_ref()).to_string();
-                        if let Some((name, email)) = parse_name_email(&value) {
-                            parsed.push(CommitAuthor {
-                                name,
-                                email,
-                                role: AuthorRole::CoAuthor,
-                            });
-                        }
-                    }
-                }
-                (message, parsed)
-            }
-            Err(_) => (String::new(), Vec::new()),
+        let Token::Committer { signature } = tokens
+            .next()
+            .context("Missing committer")?
+            .context("Failed to read committer")?
+        else {
+            anyhow::bail!("Missing committer");
+        };
+        let committer = signature.trim();
+        let committer_name = intern(&mut strings, &String::from_utf8_lossy(committer.name));
+        let committer_email = intern(&mut strings, &String::from_utf8_lossy(committer.email));
+        let committer_date = if committer.seconds() == author.seconds() {
+            author_date.clone()
+        } else {
+            format_timestamp(committer.seconds())
         };
 
-        let mut authors: Vec<CommitAuthor> = Vec::new();
-        let mut seen_emails: HashSet<String> = HashSet::new();
+        let (message, trailer_co_authors) = tokens
+            .message()
+            .map(|raw| parse_commit_message(raw))
+            .unwrap_or_default();
 
-        let primary_email = normalize_email(&author_email);
+        let mut authors = Vec::with_capacity(1 + trailer_co_authors.len());
+        let primary_email = intern(&mut strings, &normalize_email(&author_email));
         if !primary_email.is_empty() {
-            push_unique_author(
-                &mut authors,
-                &mut seen_emails,
-                author_name.clone(),
-                primary_email.clone(),
-                AuthorRole::Author,
-            );
+            authors.push(CommitAuthor {
+                name: display_name(&mut strings, &author_name, &primary_email),
+                email: primary_email.clone(),
+                role: AuthorRole::Author,
+            });
+        }
+        if !trailer_co_authors.is_empty() {
+            let mut seen_emails = HashSet::new();
+            seen_emails.insert(primary_email.clone());
+            for mut co in trailer_co_authors {
+                co.email = intern(&mut strings, &normalize_email(&co.email));
+                if !co.email.is_empty() && seen_emails.insert(co.email.clone()) {
+                    co.name = display_name(&mut strings, &co.name, &co.email);
+                    authors.push(co);
+                }
+            }
         }
 
-        for co in trailer_co_authors {
-            push_unique_author(
-                &mut authors,
-                &mut seen_emails,
-                co.name,
-                normalize_email(&co.email),
-                AuthorRole::CoAuthor,
-            );
-        }
-
-        raw_commits.push(RawCommit {
+        commits.push(CommitNode {
+            is_merge: parent_hashes.len() > 1,
+            is_root: parent_hashes.is_empty(),
+            child_count: 0,
+            is_main_tip: false,
+            branches: Vec::new(),
+            original_branch: default_branch.clone(),
             hash,
             short_hash,
             parent_hashes,
@@ -200,193 +209,7 @@ pub fn build_graph(repo_path: &Path) -> Result<GraphData> {
         });
     }
 
-    // Sort oldest first
-    raw_commits.sort_by_key(|c| c.timestamp);
-
-    // Build parent→children map for child_count
-    let mut child_count_map: HashMap<String, usize> = HashMap::new();
-    for rc in &raw_commits {
-        for parent in &rc.parent_hashes {
-            *child_count_map.entry(parent.clone()).or_insert(0) += 1;
-        }
-    }
-
-    // Build parent lookup for first-parent chasing
-    let parent_map: HashMap<&str, &[String]> = raw_commits
-        .iter()
-        .map(|c| (c.hash.as_str(), c.parent_hashes.as_slice()))
-        .collect();
-    let all_hashes: HashSet<String> = raw_commits.iter().map(|c| c.hash.clone()).collect();
-
-    // --- First-parent chain for main branch ---
-    let main_tip_hash = branches_raw
-        .iter()
-        .find(|(name, _)| name == &main_branch_name)
-        .map(|(_, id)| id.to_string())
-        .unwrap_or_default();
-
-    let mut main_first_parent: HashSet<String> = HashSet::new();
-    {
-        let mut current = main_tip_hash.clone();
-        while all_hashes.contains(&current) {
-            main_first_parent.insert(current.clone());
-            if let Some(parents) = parent_map.get(current.as_str()) {
-                if let Some(first) = parents.first() {
-                    current = first.clone();
-                } else {
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
-    // --- Assign original_branch for each commit ---
-    //
-    // Strategy: "closest-tip wins".
-    // For every commit that is NOT on the main first-parent chain we record
-    // (branch_name, depth_from_tip) for each branch whose first-parent chain
-    // reaches it before hitting main.  The branch with the smallest depth
-    // wins, breaking ties by preferring the branch that appears first in
-    // branches_raw (which has local branches before remotes).
-    //
-    // This avoids the old "first-branch-wins" bug where an ephemeral
-    // locally-checked-out branch could steal commits that logically belong
-    // to a longer-lived named branch.
-
-    // commit_hash → (best_depth, branch_name)
-    let mut commit_best: HashMap<String, (usize, String)> = HashMap::new();
-
-    for (branch_name, tip_oid) in &branches_raw {
-        if branch_name == &main_branch_name {
-            continue;
-        }
-        let tip_hash = tip_oid.to_string();
-        let mut current = tip_hash;
-        let mut depth: usize = 0;
-        while all_hashes.contains(&current) {
-            if main_first_parent.contains(&current) {
-                break;
-            }
-            let entry = commit_best.entry(current.clone());
-            match entry {
-                std::collections::hash_map::Entry::Occupied(mut e) => {
-                    if depth < e.get().0 {
-                        e.insert((depth, branch_name.clone()));
-                    }
-                    // If same depth, keep existing (preserves branches_raw order priority).
-                }
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert((depth, branch_name.clone()));
-                }
-            }
-            if let Some(parents) = parent_map.get(current.as_str()) {
-                if let Some(first) = parents.first() {
-                    current = first.clone();
-                    depth += 1;
-                } else {
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
-    let mut original_branch_map: HashMap<String, String> = HashMap::new();
-
-    // Assign main first-parent commits
-    for h in &main_first_parent {
-        original_branch_map.insert(h.clone(), main_branch_name.clone());
-    }
-
-    // Apply best-branch assignments for non-main commits
-    for (hash, (_, branch_name)) in commit_best {
-        original_branch_map.insert(hash, branch_name);
-    }
-
-    // Any remaining commits (unreachable from any branch tip before main) default to main
-    for rc in &raw_commits {
-        original_branch_map
-            .entry(rc.hash.clone())
-            .or_insert_with(|| main_branch_name.clone());
-    }
-
-    // --- Build tip_branches: map from tip hash → branch names (multiple branches may share a tip) ---
-    let mut tip_hash_to_branches: HashMap<String, Vec<String>> = HashMap::new();
-    for (name, oid) in &branches_raw {
-        tip_hash_to_branches
-            .entry(oid.to_string())
-            .or_default()
-            .push(name.clone());
-    }
-
-    // --- Build AuthorInfo (deduplicated by email) ---
-    let mut email_to_names: HashMap<String, HashMap<String, usize>> = HashMap::new();
-    for rc in &raw_commits {
-        let mut commit_seen: HashSet<String> = HashSet::new();
-        for author in &rc.authors {
-            let email = author.email.to_lowercase();
-            if email.is_empty() || !commit_seen.insert(email.clone()) {
-                continue;
-            }
-            let entry = email_to_names.entry(email).or_default();
-            *entry.entry(author.name.clone()).or_insert(0) += 1;
-        }
-    }
-    let mut authors: Vec<AuthorInfo> = email_to_names
-        .into_iter()
-        .map(|(email, names)| {
-            let total: usize = names.values().sum();
-            let name = names
-                .into_iter()
-                .max_by_key(|(_, count)| *count)
-                .map(|(n, _)| n)
-                .unwrap_or_default();
-            AuthorInfo {
-                name,
-                email,
-                commit_count: total,
-            }
-        })
-        .collect();
-    authors.sort_by(|a, b| b.commit_count.cmp(&a.commit_count));
-
-    // --- Build CommitNode list ---
-    let commits: Vec<CommitNode> = raw_commits
-        .iter()
-        .map(|rc| {
-            let original_branch = original_branch_map
-                .get(&rc.hash)
-                .cloned()
-                .unwrap_or_else(|| main_branch_name.clone());
-            let branches: Vec<String> = tip_hash_to_branches
-                .get(&rc.hash)
-                .cloned()
-                .unwrap_or_default();
-            CommitNode {
-                hash: rc.hash.clone(),
-                short_hash: rc.short_hash.clone(),
-                parent_hashes: rc.parent_hashes.clone(),
-                authors: rc.authors.clone(),
-                author_name: rc.author_name.clone(),
-                author_email: rc.author_email.clone(),
-                timestamp: rc.timestamp,
-                author_date: rc.author_date.clone(),
-                committer_name: rc.committer_name.clone(),
-                committer_email: rc.committer_email.clone(),
-                committer_date: rc.committer_date.clone(),
-                message: rc.message.clone(),
-                branches,
-                original_branch,
-                is_merge: rc.parent_hashes.len() > 1,
-                child_count: child_count_map.get(&rc.hash).copied().unwrap_or(0),
-                is_main_tip: rc.hash == main_tip_hash,
-                is_root: rc.parent_hashes.is_empty(),
-            }
-        })
-        .collect();
+    drop(strings);
 
     let total_commits = commits.len();
 
@@ -405,6 +228,36 @@ pub fn build_graph(repo_path: &Path) -> Result<GraphData> {
             is_main: name == &main_branch_name,
         })
         .collect();
+
+    populate_topology(&mut commits, indices, &branches_raw, &main_branch_name);
+    // Sort compact (timestamp, index) pairs, preserving walk order on ties.
+    commits.sort_by_cached_key(|c| c.timestamp);
+
+    // Each commit contains unique, normalized author emails.
+    let mut email_to_names: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
+    for commit in &commits {
+        for author in &commit.authors {
+            let names = email_to_names.entry(&author.email).or_default();
+            *names.entry(&author.name).or_insert(0) += 1;
+        }
+    }
+    let mut authors: Vec<AuthorInfo> = email_to_names
+        .into_iter()
+        .map(|(email, names)| {
+            let total: usize = names.values().sum();
+            let name = names
+                .into_iter()
+                .max_by_key(|(_, count)| *count)
+                .map(|(n, _)| n)
+                .unwrap_or_default();
+            AuthorInfo {
+                name: name.to_owned(),
+                email: email.to_owned(),
+                commit_count: total,
+            }
+        })
+        .collect();
+    authors.sort_by(|a, b| b.commit_count.cmp(&a.commit_count));
 
     // Derive repo name
     let repo_name = repo_path
@@ -426,10 +279,79 @@ pub fn build_graph(repo_path: &Path) -> Result<GraphData> {
     })
 }
 
+fn populate_topology(
+    commits: &mut [CommitNode],
+    indices: HashMap<gix::ObjectId, usize>,
+    branches: &[(String, gix::ObjectId)],
+    main: &str,
+) {
+    let mut children = vec![0; commits.len()];
+    let mut first_parent = vec![None; commits.len()];
+    for (i, commit) in commits.iter().enumerate() {
+        for (position, hash) in commit.parent_hashes.iter().enumerate() {
+            if let Some(&parent) = indices.get(hash) {
+                children[parent] += 1;
+                if position == 0 {
+                    first_parent[i] = Some(parent);
+                }
+            }
+        }
+    }
+    let tips: Vec<_> = branches
+        .iter()
+        .filter_map(|(name, id)| Some((*indices.get(id)?, name.as_str())))
+        .collect();
+    drop(indices);
+
+    for &(i, name) in &tips {
+        commits[i].branches.push(name.to_owned());
+        commits[i].is_main_tip |= name == main;
+    }
+    let assignments = assign_branches(&first_parent, &tips, main);
+    let mut names = HashSet::new();
+    for (i, commit) in commits.iter_mut().enumerate() {
+        commit.child_count = children[i];
+        if assignments[i] != main {
+            commit.original_branch = intern(&mut names, assignments[i]);
+        }
+    }
+}
+
+fn assign_branches<'a>(
+    first_parent: &[Option<usize>],
+    tips: &[(usize, &'a str)],
+    main: &'a str,
+) -> Vec<&'a str> {
+    let mut assigned = vec![None; first_parent.len()];
+    let mut current = tips.iter().find(|(_, name)| *name == main).map(|&(i, _)| i);
+    while let Some(i) = current {
+        assigned[i] = Some(main);
+        current = first_parent[i];
+    }
+
+    // Breadth-first traversal from all tips visits the closest tip first.
+    // FIFO preserves branch order for ties. Once two paths meet, the winner
+    // also wins every remaining first-parent ancestor on their shared path.
+    let mut queue: VecDeque<_> = tips.iter().copied().collect();
+    while let Some((i, name)) = queue.pop_front() {
+        if assigned[i].is_some() {
+            continue;
+        }
+        assigned[i] = Some(name);
+        if let Some(parent) = first_parent[i] {
+            queue.push_back((parent, name));
+        }
+    }
+    assigned
+        .into_iter()
+        .map(|name| name.unwrap_or(main))
+        .collect()
+}
+
 fn extract_github_url(repo: &gix::Repository) -> Option<String> {
     let remote_names = repo.remote_names();
     for name in remote_names.iter() {
-        let Ok(remote) = repo.find_remote(name.as_ref()) else {
+        let Ok(remote) = repo.find_remote(name) else {
             continue;
         };
         let Some(url_obj) = remote.url(gix::remote::Direction::Fetch) else {
@@ -520,6 +442,26 @@ fn days_to_ymd(days: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
+fn parse_commit_message(raw: &[u8]) -> (String, Vec<CommitAuthor>) {
+    // Skip leading blank lines before gix splits the title at the first blank line.
+    let m = gix::objs::commit::MessageRef::from_bytes(raw.trim_ascii_start());
+    let message = String::from_utf8_lossy(m.title).trim().to_string();
+    let mut parsed: Vec<CommitAuthor> = Vec::new();
+    if let Some(body) = m.body() {
+        for trailer in body.trailers().co_authored_by() {
+            let value = String::from_utf8_lossy(trailer.value.as_ref());
+            if let Some((name, email)) = parse_name_email(&value) {
+                parsed.push(CommitAuthor {
+                    name: name.into(),
+                    email: email.into(),
+                    role: AuthorRole::CoAuthor,
+                });
+            }
+        }
+    }
+    (message, parsed)
+}
+
 fn parse_name_email(input: &str) -> Option<(String, String)> {
     let lt = input.rfind('<')?;
     let gt = input[lt..].find('>')? + lt;
@@ -538,29 +480,22 @@ fn normalize_email(email: &str) -> String {
     email.trim().to_lowercase()
 }
 
-fn push_unique_author(
-    authors: &mut Vec<CommitAuthor>,
-    seen_emails: &mut HashSet<String>,
-    name: String,
-    email: String,
-    role: AuthorRole,
-) {
-    if email.is_empty() || !seen_emails.insert(email.clone()) {
-        return;
+fn display_name(strings: &mut HashSet<Rc<str>>, name: &str, email: &Rc<str>) -> Rc<str> {
+    let name = name.trim();
+    if name.is_empty() {
+        email.clone()
+    } else {
+        intern(strings, name)
     }
-    let display_name = {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            email.clone()
-        } else {
-            trimmed.to_string()
-        }
-    };
-    authors.push(CommitAuthor {
-        name: display_name,
-        email,
-        role,
-    });
+}
+
+fn intern(strings: &mut HashSet<Rc<str>>, value: &str) -> Rc<str> {
+    if let Some(existing) = strings.get(value) {
+        return existing.clone();
+    }
+    let value: Rc<str> = Rc::from(value);
+    strings.insert(value.clone());
+    value
 }
 
 fn read_mailmap(repo_path: &Path) -> Mailmap {
@@ -688,4 +623,47 @@ fn resolve_alias(email: &str, aliases: &HashMap<String, String>) -> Option<Strin
         current = next.clone();
     }
     Some(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{assign_branches, parse_commit_message};
+
+    #[test]
+    fn leading_blank_lines_preserve_title_and_trailer_only_body() {
+        let (title, coauthors) = parse_commit_message(
+            b"\n\nFirst line\nsecond line\n\nCo-authored-by: Ada <ada@example.org>\n",
+        );
+        assert_eq!(title, "First line\nsecond line");
+        assert_eq!(coauthors.len(), 1);
+        assert_eq!(coauthors[0].email.as_ref(), "ada@example.org");
+    }
+
+    #[test]
+    fn nearest_tip_wins_with_main_priority_and_stable_ties() {
+        // long -> 7 -> 6 -> 2, left -> 3 -> 2, right -> 4 -> 2.
+        // Commit 5 is reachable only via a merge's second parent.
+        let first_parent = [
+            None,
+            Some(0),
+            Some(0),
+            Some(2),
+            Some(2),
+            Some(0),
+            Some(2),
+            Some(6),
+        ];
+        let tips = [
+            (7, "long"),
+            (3, "left"),
+            (4, "right"),
+            (3, "alias"),
+            (0, "old"),
+            (1, "main"),
+        ];
+        assert_eq!(
+            assign_branches(&first_parent, &tips, "main"),
+            ["main", "main", "left", "left", "right", "main", "long", "long"]
+        );
+    }
 }

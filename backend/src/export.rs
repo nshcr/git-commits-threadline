@@ -55,25 +55,24 @@ pub fn export_all() -> Result<()> {
         println!("Processing repository: {}", repo_name);
 
         match build_graph(&path) {
-            Ok(mut graph) => {
+            Ok(graph) => {
                 let repo_dist = dist_dir.join(&repo_name);
                 let data_dir = repo_dist.join("data");
                 fs::create_dir_all(&data_dir)
                     .with_context(|| format!("Failed to create {}", data_dir.display()))?;
 
-                // Sort commits oldest-first for chronological chunking
-                graph.commits.sort_by_key(|c| c.timestamp);
-
                 // Split commits into content-hashed chunks
                 let mut chunk_infos: Vec<ChunkInfo> = Vec::new();
+                let mut chunk_json = Vec::new();
                 for (chunk_idx, chunk_commits) in graph.commits.chunks(CHUNK_SIZE).enumerate() {
                     let chunk_data = ChunkData {
                         index: chunk_idx,
-                        commits: chunk_commits.to_vec(),
+                        commits: chunk_commits,
                     };
-                    let chunk_json =
-                        serde_json::to_string(&chunk_data).context("Failed to serialize chunk")?;
-                    let hash = content_hash(chunk_json.as_bytes());
+                    chunk_json.clear();
+                    serde_json::to_writer(&mut chunk_json, &chunk_data)
+                        .context("Failed to serialize chunk")?;
+                    let hash = content_hash(&chunk_json);
                     let filename = format!("chunk-{}.json", hash);
                     fs::write(data_dir.join(&filename), &chunk_json)
                         .with_context(|| format!("Failed to write {}", filename))?;
